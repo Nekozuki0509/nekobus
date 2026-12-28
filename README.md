@@ -21,11 +21,11 @@ nekobus-state = { git = "https://github.com/Nekozuki0509/nekobus" }
 中身は MessagePack で送る。serde の型ならそのまま使え、`serde_json::Value` や `flatten` も送れる。項目を足すときは `#[serde(default)]` を付ける。
 
 ```rust,ignore
-use nekobus::{NATS_URL, Service};
+use nekobus::{Service, nats_url};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let mut service = Service::local("main"); // NATS を使うなら Service::nats("myproj", "main", NATS_URL).await?
+    let mut service = Service::local("main"); // NATS を使うなら Service::nats("myproj", "main", &nats_url()).await?
     service.handle("double", |_ctx, x: u32| async move { Ok(x * 2) });
     service.spawn(|ctx| async move {
         let y: u32 = ctx.call("main", "double", &21u32).await?;
@@ -44,6 +44,7 @@ async fn main() -> anyhow::Result<()> {
 | `emit_durable` | `on_durable_event` | 全サービス | 起動後に届く |
 
 - `call` の待ち時間は10秒。長い処理は `call_timeout` を使う。`Timeout` は「実行されたか分からない」。
+- `nats_url()` は環境変数 `NEKOBUS_NATS_URL` を読む(既定 `nats://127.0.0.1:4222`)。
 - `Service::nats` の1つ目の引数は、NATS 上の名前の先頭に付けるプロジェクト名。値が違うサービスには届かない。
 - `ordered_jobs()` でジョブを届いた順に1件ずつ処理する。
 - `Service::add` で部品(`Module`)を載せる。
@@ -93,23 +94,23 @@ CONFIG.update(|c| c.name = "x".into())?; // 保存してから反映
 
 ## DB
 
-モジュール名を、データベース名とそのデータベース専用のユーザー名にする。返るのは SurrealDB のクライアントそのもの。
+プロジェクト名を Namespace、モジュール名を、データベース名とそのデータベース専用のユーザー名にする。返るのは SurrealDB のクライアントそのもの。
 
 ```toml
 nekobus-db = { git = "https://github.com/Nekozuki0509/nekobus" }
 ```
 
 ```rust,ignore
-let db = nekobus_db::connect("werewolf").await?;
+let db = nekobus_db::connect("myproj", "werewolf").await?;
 ```
 
-接続先は環境変数 `NEKOBUS_DB_URL`(既定 `ws://127.0.0.1:8000`)、`NEKOBUS_DB_NS`(既定 `neko`)、`NEKOBUS_DB_PASSWORD`。設定ファイルから読むなら `nekobus_db::Config` を使う。
+接続先は環境変数 `NEKOBUS_DB_URL`(既定 `ws://127.0.0.1:8000`)、`NEKOBUS_DB_PASSWORD`。設定ファイルから読むなら `nekobus_db::Config` を使う。
 
 モジュールを足すときは、root で一度だけユーザーを作る(名前に `-` があるときは `` ` `` で囲む)。
 
 ```sql
-DEFINE NAMESPACE IF NOT EXISTS neko;
-USE NS neko;
+DEFINE NAMESPACE IF NOT EXISTS myproj;
+USE NS myproj;
 DEFINE DATABASE IF NOT EXISTS werewolf;
 USE DB werewolf;
 DEFINE USER werewolf ON DATABASE PASSWORD '...' ROLES EDITOR;

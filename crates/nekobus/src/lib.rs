@@ -26,7 +26,13 @@ pub use local::LocalBus;
 pub use service::{Module, Service};
 pub use typed::{Event, Job, Rpc, ServiceName};
 
+/// 既定の接続先。
 pub const NATS_URL: &str = "nats://127.0.0.1:4222";
+
+/// 環境変数 `NEKOBUS_NATS_URL`。なければ [`NATS_URL`]。
+pub fn nats_url() -> String {
+    std::env::var("NEKOBUS_NATS_URL").unwrap_or_else(|_| NATS_URL.into())
+}
 
 /// 全サービスが起動時に自動で出すイベント。
 pub const SERVICE_STARTED: &str = "service.started";

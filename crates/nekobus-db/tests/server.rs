@@ -31,8 +31,8 @@ async fn module_user_sees_only_its_database() -> anyhow::Result<()> {
     }
 
     let config =
-        |password: &str| Config { url: url.clone(), namespace: "test".into(), password: password.into() };
-    let alpha = config("pw-alpha").connect("alpha").await?;
+        |password: &str| Config { url: url.clone(), password: password.into() };
+    let alpha = config("pw-alpha").connect("test", "alpha").await?;
     let _: Option<Row> = alpha.upsert(("row", "mine")).content(Row { n: 1 }).await?;
     let mine: Option<Row> = alpha.select(("row", "mine")).await?;
     assert_eq!(mine, Some(Row { n: 1 }));
@@ -42,6 +42,6 @@ async fn module_user_sees_only_its_database() -> anyhow::Result<()> {
     let other: surrealdb::Result<Option<Row>> = alpha.select(("row", "secret")).await;
     assert!(!matches!(other, Ok(Some(_))), "beta が読めた: {other:?}");
 
-    assert!(config("wrong").connect("alpha").await.is_err());
+    assert!(config("wrong").connect("test", "alpha").await.is_err());
     Ok(())
 }
