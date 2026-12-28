@@ -18,11 +18,13 @@ mod local;
 mod nats;
 mod node;
 mod service;
+mod typed;
 
 pub use ctx::Ctx;
 pub use error::CallError;
 pub use local::LocalBus;
 pub use service::{Module, Service};
+pub use typed::{Event, Job, Rpc, ServiceName};
 
 pub const NATS_URL: &str = "nats://127.0.0.1:4222";
 

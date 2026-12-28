@@ -48,6 +48,38 @@ async fn main() -> anyhow::Result<()> {
 - `Service::add` で部品(`Module`)を載せる。
 - プロセス内通信では何も保存しない。
 
+### 型に宛先を結びつける
+
+名前と応答の型を、送る型に一度だけ書いておく。打ち間違いや型の取り違えがコンパイルエラーになる。
+
+```rust,ignore
+use nekobus::{Rpc, ServiceName};
+
+enum Name { Example }
+impl ServiceName for Name {
+    fn name(&self) -> &'static str {
+        match self { Self::Example => "example" }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Double(u32);
+impl Rpc for Double {
+    const SERVICE: &'static dyn ServiceName = &Name::Example;
+    const OP: &'static str = "double";
+    type Res = u32;
+}
+
+service.serve(|_ctx, Double(x)| async move { Ok(x * 2) });
+let y = ctx.request(&Double(21)).await?; // u32
+```
+
+| trait | 送る側 | 受ける側 | 対応する文字列版 |
+|---|---|---|---|
+| `Rpc` | `request` | `serve` | `call` / `handle` |
+| `Job` | `submit` | `serve_job` | `send` / `handle_job` |
+| `Event` | `publish` | `subscribe` | `emit` / `on_event`(`DURABLE = true` なら `emit_durable` / `on_durable_event`) |
+
 ## 状態・設定
 
 ```rust,ignore

@@ -7,4 +7,6 @@
 - 読めないジョブは再配送せず破棄する。
 - `ordered_jobs()` はサービスのジョブ全体に効く(consumer の `max_ack_pending = 1`)。
 - プロセス内通信のイベントは、`run` の前でも登録済みのハンドラに届く。
+- `Rpc` などの宛先は `&'static dyn ServiceName`。サービスの一覧(enum)は使う側のプロジェクトにあり、`nekobus` からは見えないため。
+- 永続イベントかどうかは `Event::DURABLE` で型に決める。出す側と受ける側で食い違うと、エラーにならず届かないため。
 - crates.io には公開しない(`publish = false`)。
