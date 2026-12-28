@@ -53,3 +53,19 @@ async fn events_and_pending_jobs() {
     }
     running.abort();
 }
+
+/// `run` の直前の登録も、受信に間に合う。
+#[tokio::test]
+async fn before_run() {
+    let mut service = Service::local("late");
+    service.before_run(|s| {
+        s.handle("double", |_, x: u32| async move { Ok(x * 2) });
+    });
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    service.spawn(|ctx| async move {
+        let _ = tx.send(ctx.call::<u32>("late", "double", &4u32).await?);
+        Ok(())
+    });
+    tokio::spawn(service.run());
+    assert_eq!(rx.await.unwrap(), 8);
+}

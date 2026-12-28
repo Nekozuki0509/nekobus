@@ -19,9 +19,12 @@ pub trait Module {
 
 type Task = Box<dyn FnOnce(Ctx) -> BoxFuture<'static, anyhow::Result<()>> + Send>;
 
+type Before = Box<dyn FnOnce(&mut Service) + Send>;
+
 /// 1プロセスに1つ。自分の処理も部品も、すべてここに載せる。
 pub struct Service {
     ctx: Ctx,
+    before: Vec<Before>,
     tasks: Vec<Task>,
 }
 
@@ -64,7 +67,7 @@ impl Service {
     pub fn on_bus(bus: &LocalBus, name: &str) -> Self {
         let node = Node::new(name);
         bus.join(node.clone());
-        Self { ctx: Ctx { node, transport: Transport::Local(bus.clone()) }, tasks: Vec::new() }
+        Self { ctx: Ctx { node, transport: Transport::Local(bus.clone()) }, before: Vec::new(), tasks: Vec::new() }
     }
 
     /// `prefix` は NATS 上の名前の先頭に付けるプロジェクト名。同じ値のサービス同士だけがやり取りできる。
@@ -81,7 +84,7 @@ impl Service {
     pub fn from_client(prefix: &str, name: &str, client: async_nats::Client) -> Self {
         crate::nats::check_prefix(prefix);
         let transport = Transport::Nats { client, prefix: prefix.into() };
-        Self { ctx: Ctx { node: Node::new(name), transport }, tasks: Vec::new() }
+        Self { ctx: Ctx { node: Node::new(name), transport }, before: Vec::new(), tasks: Vec::new() }
     }
 
     pub fn ctx(&self) -> Ctx {
@@ -94,6 +97,12 @@ impl Service {
 
     pub fn add(&mut self, module: impl Module) -> &mut Self {
         module.install(self);
+        self
+    }
+
+    /// `run` の直前、受信を始める前に行う登録。部品が、それまでに集めた内容を確定するために使う。
+    pub fn before_run(&mut self, f: impl FnOnce(&mut Self) + Send + 'static) -> &mut Self {
+        self.before.push(Box::new(f));
         self
     }
 
@@ -230,8 +239,13 @@ impl Service {
         }
     }
 
-    async fn drive(self, stop: impl Future<Output = ()>) -> anyhow::Result<()> {
-        let Self { ctx, tasks } = self;
+    async fn drive(mut self, stop: impl Future<Output = ()>) -> anyhow::Result<()> {
+        while !self.before.is_empty() {
+            for f in std::mem::take(&mut self.before) {
+                f(&mut self);
+            }
+        }
+        let Self { ctx, tasks, .. } = self;
         let mut set = JoinSet::new();
 
         // 受信ループは終わったら異常。部品の処理は Ok なら終わってよい。

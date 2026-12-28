@@ -47,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
 - `nats_url()` は環境変数 `NEKOBUS_NATS_URL` を読む(既定 `nats://127.0.0.1:4222`)。
 - `Service::nats` の1つ目の引数は、NATS 上の名前の先頭に付けるプロジェクト名。値が違うサービスには届かない。
 - `ordered_jobs()` でジョブを届いた順に1件ずつ処理する。
-- `Service::add` で部品(`Module`)を載せる。
+- `Service::add` で部品(`Module`)を載せる。部品は `before_run` で、`run` の直前に登録を確定できる。
 - プロセス内通信では何も保存しない。
 
 ### 型に宛先を結びつける
