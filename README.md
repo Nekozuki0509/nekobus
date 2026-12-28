@@ -186,7 +186,7 @@ ACCOUNTS.all().fetch(Account::GUILD).await?;            // 参照先も読む。
 
 ```rust,ignore
 DB.transaction(async |tx| {
-    let accounts = ACCOUNTS.on(tx);
+    let accounts = ACCOUNTS.on(&tx);
     accounts.upsert(from, |a| a.balance -= 10).await?;
     accounts.upsert(to, |a| a.balance += 10).await?;
     Ok(())

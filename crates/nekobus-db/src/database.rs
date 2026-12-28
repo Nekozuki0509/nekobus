@@ -1,6 +1,11 @@
 //! 接続とトランザクション。
 
-use std::{future::Future, hash::BuildHasher, sync::OnceLock, time::Duration};
+use std::{
+    future::Future,
+    hash::BuildHasher,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result};
 use surrealdb::{
@@ -88,32 +93,40 @@ impl Database {
     ///
     /// ```ignore
     /// DB.transaction(async |tx| {
-    ///     let accounts = ACCOUNTS.on(tx);
+    ///     let accounts = ACCOUNTS.on(&tx);
     ///     accounts.upsert(&from, |a| a.balance -= 10).await?;
     ///     accounts.upsert(&to, |a| a.balance += 10).await?;
     ///     Ok(())
     /// }).await?;
     /// ```
-    pub async fn transaction<T>(&self, f: impl AsyncFn(&Tx) -> Result<T>) -> Result<T> {
-        retry(async || {
-            let tx = Tx(self.client()?.clone().begin().await?);
-            match f(&tx).await {
-                Ok(value) => {
-                    tx.0.commit().await?;
-                    Ok(value)
-                }
+    pub async fn transaction<T, Fut>(&self, f: impl Fn(Tx) -> Fut + Send + Sync) -> Result<T>
+    where
+        T: Send,
+        Fut: Future<Output = Result<T>> + Send,
+    {
+        let mut attempt = 0;
+        loop {
+            let tx = Tx(Arc::new(self.client()?.clone().begin().await?));
+            let result = f(tx.clone()).await;
+            let tx = Arc::into_inner(tx.0).context("tx は、トランザクションの処理が終わるまでに手放してください")?;
+            let result = match result {
+                Ok(value) => tx.commit().await.map(|_| value).map_err(Into::into),
                 Err(e) => {
-                    let _ = tx.0.cancel().await;
+                    let _ = tx.cancel().await;
                     Err(e)
                 }
+            };
+            match result {
+                Err(e) if wait_for_retry(&mut attempt, is_conflict(&e)).await => {}
+                other => return other,
             }
-        })
-        .await
+        }
     }
 }
 
-/// 実行中のトランザクション。`TABLE.on(tx)` で使う。
-pub struct Tx(pub(crate) Transaction<Any>);
+/// 実行中のトランザクション。`TABLE.on(&tx)` で使う。
+#[derive(Clone)]
+pub struct Tx(Arc<Transaction<Any>>);
 
 impl Tx {
     /// SurrealQL をそのまま実行する。
@@ -129,20 +142,17 @@ fn is_conflict(error: &anyhow::Error) -> bool {
     })
 }
 
-async fn retry<T, Fut: Future<Output = Result<T>>>(f: impl Fn() -> Fut) -> Result<T> {
-    let mut attempt = 0;
-    loop {
-        match f().await {
-            Err(e) if attempt < RETRIES && is_conflict(&e) => {
-                attempt += 1;
-                // 同時に失敗した相手とずれるように、範囲を広げながらランダムに待つ
-                let range = (4_u64 << attempt.min(6)) * 1000;
-                let random = std::hash::RandomState::new().hash_one(attempt);
-                tokio::time::sleep(Duration::from_micros(random % range)).await;
-            }
-            other => return other,
-        }
+/// 他の書き込みとぶつかったなら、少し待って `true`(やり直す)を返す。
+async fn wait_for_retry(attempt: &mut u32, conflict: bool) -> bool {
+    if !conflict || *attempt >= RETRIES {
+        return false;
     }
+    *attempt += 1;
+    // 同時に失敗した相手とずれるように、範囲を広げながらランダムに待つ
+    let range = (4_u64 << (*attempt).min(6)) * 1000;
+    let random = std::hash::RandomState::new().hash_one(*attempt);
+    tokio::time::sleep(Duration::from_micros(random % range)).await;
+    true
 }
 
 /// どこで実行するか。
@@ -156,23 +166,27 @@ impl Exec<'_> {
     /// 1文を実行し、結果の行を返す。
     pub async fn run(self, table: &'static str, sql: Sql) -> Result<Vec<Value>> {
         let (sql, vars) = sql.render();
-        let result = match self {
-            Exec::Tx(tx) => tx.0.query(sql.as_str()).bind(vars).await.and_then(|r| r.check()),
-            Exec::Db(database) => {
-                let db = database.client()?;
-                anyhow::ensure!(
-                    database.tables.iter().flatten().any(|(name, _)| *name == table),
-                    "Database に {table} のテーブルが登録されていません(.table::<..>() を足してください)"
-                );
-                retry(async || Ok(db.query(sql.as_str()).bind(vars.clone()).await?.check()?)).await.map_err(
-                    |e| match e.downcast::<surrealdb::Error>() {
-                        Ok(e) => e,
-                        Err(e) => surrealdb::Error::internal(format!("{e:#}")),
-                    },
-                )
+        let mut attempt = 0;
+        let result = loop {
+            let query = match self {
+                Exec::Tx(tx) => tx.0.query(sql.as_str()),
+                Exec::Db(database) => {
+                    anyhow::ensure!(
+                        database.tables.iter().flatten().any(|(name, _)| *name == table),
+                        "Database に {table} のテーブルが登録されていません(.table::<..>() を足してください)"
+                    );
+                    database.client()?.query(sql.as_str())
+                }
+            };
+            let result = query.bind(vars.clone()).await.and_then(|r| r.check()).with_context(|| sql.clone());
+            // トランザクションの中なら、全体をやり直す
+            let retry = |e| matches!(self, Exec::Db(_)) && is_conflict(e);
+            match result {
+                Err(e) if wait_for_retry(&mut attempt, retry(&e)).await => {}
+                other => break other,
             }
         };
-        match result.with_context(|| sql)?.take::<Value>(0)? {
+        match result?.take::<Value>(0)? {
             Value::Array(rows) => Ok(rows.into_vec()),
             Value::None | Value::Null => Ok(Vec::new()),
             row => Ok(vec![row]),

@@ -106,7 +106,8 @@ impl<R: Record> Table<R> {
     /// 他の書き込みとぶつかると、新しい値を読み直してやり直す。
     pub async fn update(&self, key: impl Into<R::Key>, f: impl Fn(&mut R) + Send + Sync) -> Result<Option<R>> {
         let key = key.into();
-        self.db.transaction(async |tx| self.on(tx).update_key(&key, &f).await).await
+        let (key, f) = (&key, &f);
+        self.db.transaction(|tx| async move { self.on(&tx).update_key(key, f).await }).await
     }
 
     /// [`Table::update`] と同じ。行がなければ `Default` から始めて作る。
@@ -115,7 +116,8 @@ impl<R: Record> Table<R> {
         R: Default,
     {
         let key = key.into();
-        self.db.transaction(async |tx| self.on(tx).upsert_key(&key, &f).await).await
+        let (key, f) = (&key, &f);
+        self.db.transaction(|tx| async move { self.on(&tx).upsert_key(key, f).await }).await
     }
 
     /// これから起きる変更を受け取る。

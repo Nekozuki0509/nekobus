@@ -101,6 +101,24 @@ pub struct Friend {
     pub since: u32,
 }
 
+/// ハンドラの中(`Send` な Future)でも、手元の値を借りて使える。
+async fn transfer(from: String, to: String, amount: u64) -> anyhow::Result<u64> {
+    ACCOUNTS.upsert(from.as_str(), |a| a.balance += amount).await?;
+    ACCOUNTS.update(from.as_str(), |a| a.debt += amount).await?;
+    ACCOUNTS.filter(Account::USER.eq(from.as_str())).set(Account::DEBT, 0).await?;
+    DB.transaction(async |tx| {
+        let accounts = ACCOUNTS.on(&tx);
+        accounts.update(from.as_str(), |a| a.balance -= amount).await?;
+        accounts.upsert(to.as_str(), |a| a.balance += amount).await?;
+        Ok(())
+    })
+    .await?;
+    let total = ACCOUNTS.filter(Account::USER.one_of([from.as_str(), to.as_str()])).sum(Account::BALANCE).await?;
+    ACCOUNTS.delete(from.as_str()).await?;
+    ACCOUNTS.delete(to.as_str()).await?;
+    Ok(total)
+}
+
 static DB: Database = Database::new()
     .table::<Account>()
     .table::<Guild>()
@@ -163,6 +181,9 @@ async fn everything() {
     }
     assert_eq!(ACCOUNTS.delete("hot").await.unwrap().unwrap().balance, 40);
 
+    let task = tokio::spawn(transfer("from".into(), "to".into(), 7));
+    assert_eq!(task.await.unwrap().unwrap(), 7);
+
     // まとめて作る、検索
     let rows = [account("a", 10), account("b", 20), account("c", 30), Account { rank: Rank::Special, ..account("d", 30) }];
     assert_eq!(ACCOUNTS.insert(rows.clone()).await.unwrap().len(), 4);
@@ -214,7 +235,7 @@ async fn everything() {
 
     // トランザクション
     let result = DB.transaction(async |tx| {
-        let accounts = ACCOUNTS.on(tx);
+        let accounts = ACCOUNTS.on(&tx);
         accounts.update("b", |a| a.balance = 999).await?;
         assert_eq!(accounts.get("b").await?.unwrap().balance, 999);
         accounts.filter(Account::USER.eq("c")).delete().await?;
