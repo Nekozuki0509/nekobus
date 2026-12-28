@@ -114,8 +114,8 @@ async fn over_nats() {
     let Ok(url) = std::env::var("NEKOBUS_TEST_NATS") else {
         return;
     };
-    let a = Service::nats(Name::A.name(), &url).await.unwrap();
-    check(a.ctx(), Service::nats(Name::B.name(), &url).await.unwrap()).await;
+    let a = Service::nats("test", Name::A.name(), &url).await.unwrap();
+    check(a.ctx(), Service::nats("test", Name::B.name(), &url).await.unwrap()).await;
 }
 
 #[test]

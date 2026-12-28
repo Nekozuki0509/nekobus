@@ -12,7 +12,7 @@ pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) enum Transport {
     Local(LocalBus),
     #[cfg(feature = "nats")]
-    Nats(async_nats::Client),
+    Nats { client: async_nats::Client, prefix: Arc<str> },
 }
 
 /// 送受信の窓口。ハンドラの第1引数として渡され、clone して持ち回れる。
@@ -69,8 +69,8 @@ impl Ctx {
                 decode(&node.call_local(ctx, op, payload, timeout).await?)
             }
             #[cfg(feature = "nats")]
-            Transport::Nats(client) => {
-                decode(&crate::nats::call(client, self.node.prefix(), service, op, payload, timeout).await?)
+            Transport::Nats { client, prefix } => {
+                decode(&crate::nats::call(client, prefix, service, op, payload, timeout).await?)
             }
         }
     }
@@ -98,7 +98,7 @@ impl Ctx {
                 Ok(())
             }
             #[cfg(feature = "nats")]
-            Transport::Nats(client) => crate::nats::send(client, self.node.prefix(), service, op, payload).await,
+            Transport::Nats { client, prefix } => crate::nats::send(client, prefix, service, op, payload).await,
         }
     }
 
@@ -111,7 +111,7 @@ impl Ctx {
                 Ok(())
             }
             #[cfg(feature = "nats")]
-            Transport::Nats(client) => crate::nats::emit(client, self.node.prefix(), topic, payload).await,
+            Transport::Nats { client, prefix } => crate::nats::emit(client, prefix, topic, payload).await,
         }
     }
 
@@ -124,7 +124,7 @@ impl Ctx {
                 Ok(())
             }
             #[cfg(feature = "nats")]
-            Transport::Nats(client) => crate::nats::emit_durable(client, self.node.prefix(), topic, payload).await,
+            Transport::Nats { client, prefix } => crate::nats::emit_durable(client, prefix, topic, payload).await,
         }
     }
 

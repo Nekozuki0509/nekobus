@@ -1,4 +1,4 @@
-//! NATS での送受信。subject と stream の名前は `Service::prefix` の値で始まる。
+//! NATS での送受信。subject と stream の名前は `Service::nats` の `prefix` で始まる。
 
 use crate::codec;
 use std::{sync::atomic::Ordering, time::Duration};
@@ -18,6 +18,17 @@ use crate::{
     CallError, Ctx,
     node::{JobHandler, JobOutcome, MAX_DELIVER, RETRY_DELAY, Reply},
 };
+
+/// subject と stream の名前に使えるか確かめる。
+pub(crate) fn check_prefix(prefix: &str) {
+    assert!(
+        !prefix.is_empty()
+            && prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            // `x` のイベント用 stream と `x_event` のジョブ用 stream が同じ名前になる
+            && !prefix.ends_with("_event"),
+        "invalid prefix: {prefix}"
+    );
+}
 
 type Loop = BoxFuture<'static, anyhow::Result<()>>;
 
@@ -91,7 +102,11 @@ pub(crate) async fn emit_durable(
 }
 
 /// 登録されているハンドラの分だけ購読し、受信ループを返す。
-pub(crate) async fn subscribe(client: Client, ctx: Ctx) -> anyhow::Result<Vec<Loop>> {
+pub(crate) async fn subscribe(
+    client: Client,
+    prefix: &str,
+    ctx: Ctx,
+) -> anyhow::Result<Vec<Loop>> {
     let (has_jobs, events, durable) = {
         let r = ctx.node.registry.read().unwrap();
         (
@@ -100,29 +115,29 @@ pub(crate) async fn subscribe(client: Client, ctx: Ctx) -> anyhow::Result<Vec<Lo
             r.durable.keys().cloned().collect::<Vec<_>>(),
         )
     };
-    let mut loops = vec![rpc_loop(client.clone(), ctx.clone()).await?];
+    let mut loops = vec![rpc_loop(client.clone(), prefix, ctx.clone()).await?];
     if has_jobs {
-        loops.push(job_loop(client.clone(), ctx.clone()).await?);
+        loops.push(job_loop(client.clone(), prefix, ctx.clone()).await?);
     }
     if !events.is_empty() {
-        loops.push(event_loop(client.clone(), ctx.clone(), events).await?);
+        loops.push(event_loop(client.clone(), prefix, ctx.clone(), events).await?);
     }
     if !durable.is_empty() {
-        loops.push(durable_loop(client.clone(), ctx.clone(), durable).await?);
+        loops.push(durable_loop(client.clone(), prefix, ctx.clone(), durable).await?);
     }
     client.flush().await?;
     Ok(loops)
 }
 
-async fn rpc_loop(client: Client, ctx: Ctx) -> anyhow::Result<Loop> {
+async fn rpc_loop(client: Client, prefix: &str, ctx: Ctx) -> anyhow::Result<Loop> {
     let name = ctx.name().to_string();
-    let prefix = format!("{}_call.{name}.", ctx.node.prefix());
-    let mut sub = client.queue_subscribe(format!("{prefix}>"), name.clone()).await?;
+    let base = format!("{prefix}_call.{name}.");
+    let mut sub = client.queue_subscribe(format!("{base}>"), name.clone()).await?;
 
     Ok(Box::pin(async move {
         while let Some(msg) = sub.next().await {
             let Some(reply) = msg.reply.clone() else { continue };
-            let Some(op) = msg.subject.as_str().strip_prefix(prefix.as_str()) else { continue };
+            let Some(op) = msg.subject.as_str().strip_prefix(base.as_str()) else { continue };
 
             let handler = ctx.node.op(op);
             let client = client.clone();
@@ -144,11 +159,16 @@ async fn rpc_loop(client: Client, ctx: Ctx) -> anyhow::Result<Loop> {
     }))
 }
 
-async fn event_loop(client: Client, ctx: Ctx, topics: Vec<String>) -> anyhow::Result<Loop> {
+async fn event_loop(
+    client: Client,
+    prefix: &str,
+    ctx: Ctx,
+    topics: Vec<String>,
+) -> anyhow::Result<Loop> {
     // queue group なし = 全インスタンスに届く
     let mut subs = Vec::new();
     for topic in topics {
-        let sub = client.subscribe(format!("{}_event.{topic}", ctx.node.prefix())).await?;
+        let sub = client.subscribe(format!("{prefix}_event.{topic}")).await?;
         subs.push(sub.map(move |m| (topic.clone(), m)));
     }
     let mut incoming = futures::stream::select_all(subs);
@@ -238,16 +258,16 @@ async fn durable_event_stream(
     .map_err(|e| anyhow::anyhow!("create stream {name}: {e}"))
 }
 
-async fn job_loop(client: Client, ctx: Ctx) -> anyhow::Result<Loop> {
+async fn job_loop(client: Client, prefix: &str, ctx: Ctx) -> anyhow::Result<Loop> {
     let name = ctx.name().to_string();
     let ordered = ctx.node.ordered.load(Ordering::Relaxed);
-    let prefix = format!("{}_job.{name}.", ctx.node.prefix());
+    let base = format!("{prefix}_job.{name}.");
     let js = jetstream::new(client);
-    let consumer: jetstream::consumer::PullConsumer = job_stream(&js, ctx.node.prefix())
+    let consumer: jetstream::consumer::PullConsumer = job_stream(&js, prefix)
         .await?
         .create_consumer(pull::Config {
             durable_name: Some(name.clone()),
-            filter_subject: format!("{prefix}>"),
+            filter_subject: format!("{base}>"),
             ack_policy: AckPolicy::Explicit,
             ack_wait: Duration::from_secs(60),
             max_deliver: MAX_DELIVER.into(),
@@ -271,7 +291,7 @@ async fn job_loop(client: Client, ctx: Ctx) -> anyhow::Result<Loop> {
                     continue;
                 }
             };
-            let Some(op) = msg.subject.as_str().strip_prefix(prefix.as_str()) else { continue };
+            let Some(op) = msg.subject.as_str().strip_prefix(base.as_str()) else { continue };
             let handlers =
                 ctx.node.registry.read().unwrap().jobs.get(op).cloned().into_iter().collect();
             let label = format!("{name}.{op}");
@@ -286,16 +306,21 @@ async fn job_loop(client: Client, ctx: Ctx) -> anyhow::Result<Loop> {
     }))
 }
 
-async fn durable_loop(client: Client, ctx: Ctx, topics: Vec<String>) -> anyhow::Result<Loop> {
+async fn durable_loop(
+    client: Client,
+    prefix: &str,
+    ctx: Ctx,
+    topics: Vec<String>,
+) -> anyhow::Result<Loop> {
     let name = ctx.name().to_string();
-    let prefix = format!("{}_devent.", ctx.node.prefix());
+    let base = format!("{prefix}_devent.");
     let js = jetstream::new(client);
     // サービスごとに1つの consumer。「なければ作成、あれば更新」なので topic を増やせる。
-    let consumer: jetstream::consumer::PullConsumer = durable_event_stream(&js, ctx.node.prefix())
+    let consumer: jetstream::consumer::PullConsumer = durable_event_stream(&js, prefix)
         .await?
         .create_consumer(pull::Config {
             durable_name: Some(name.clone()),
-            filter_subjects: topics.iter().map(|t| format!("{prefix}{t}")).collect(),
+            filter_subjects: topics.iter().map(|t| format!("{base}{t}")).collect(),
             ack_policy: AckPolicy::Explicit,
             ack_wait: Duration::from_secs(60),
             max_deliver: MAX_DELIVER.into(),
@@ -317,7 +342,7 @@ async fn durable_loop(client: Client, ctx: Ctx, topics: Vec<String>) -> anyhow::
                     continue;
                 }
             };
-            let Some(topic) = msg.subject.as_str().strip_prefix(prefix.as_str()) else { continue };
+            let Some(topic) = msg.subject.as_str().strip_prefix(base.as_str()) else { continue };
             let handlers =
                 ctx.node.registry.read().unwrap().durable.get(topic).cloned().unwrap_or_default();
             let label = format!("{name}/{topic}");

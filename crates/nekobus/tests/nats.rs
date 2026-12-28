@@ -13,7 +13,7 @@ async fn roundtrip_over_nats() {
     let (a_name, b_name) = (format!("a{n}"), format!("b{n}"));
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
-    let a = Service::nats(&a_name, &url).await.unwrap();
+    let a = Service::nats("test", &a_name, &url).await.unwrap();
     let ctx = a.ctx();
 
     // 相手がいない
@@ -25,7 +25,7 @@ async fn roundtrip_over_nats() {
         ctx.send(&b_name, "job", &format!("job{i}")).await.unwrap();
     }
 
-    let mut b = Service::nats(&b_name, &url).await.unwrap();
+    let mut b = Service::nats("test", &b_name, &url).await.unwrap();
     b.handle("double", |_, x: u32| async move { Ok(x * 2) });
     b.handle("slow", |_, (): ()| async move {
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -77,8 +77,7 @@ async fn prefixes_are_separate() {
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let mut ctxs = Vec::new();
     for p in ["p1", "p2"] {
-        let mut s = Service::nats("same", &url).await.unwrap();
-        s.prefix(&format!("{p}_{n}"));
+        let mut s = Service::nats(&format!("{p}_{n}"), "same", &url).await.unwrap();
         s.handle("who", move |_, (): ()| async move { Ok(p.to_string()) });
         let t = tx.clone();
         s.handle_job("job", move |_, v: String| {
@@ -103,8 +102,7 @@ async fn prefixes_are_separate() {
     }
     for (p, ctx) in ctxs {
         // 自分宛ては通信路を通らないので、別のサービスから呼ぶ
-        let mut other = Service::nats("other", &url).await.unwrap();
-        other.prefix(&format!("{p}_{n}"));
+        let other = Service::nats(&format!("{p}_{n}"), "other", &url).await.unwrap();
         assert_eq!(other.ctx().call::<String>("same", "who", &()).await, Ok(p.to_string()));
         ctx.send("same", "job", &p).await.unwrap();
         ctx.emit("ev", &p).await.unwrap();
@@ -118,8 +116,8 @@ async fn prefixes_are_separate() {
     }
     assert!(timeout(Duration::from_millis(500), rx.recv()).await.is_err());
 
-    // 指定しなければ既定の prefix になり、どちらにも届かない
-    let plain = Service::nats("other", &url).await.unwrap();
+    // どちらとも違う prefix からは届かない
+    let plain = Service::nats("test", "other", &url).await.unwrap();
     let r = plain.ctx().call::<String>("same", "who", &()).await;
     assert!(matches!(r, Err(CallError::Unreachable(_))), "{r:?}");
 }

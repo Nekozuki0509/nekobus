@@ -25,7 +25,7 @@ use nekobus::{NATS_URL, Service};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let mut service = Service::local("main"); // NATS を使うなら Service::nats("main", NATS_URL).await?
+    let mut service = Service::local("main"); // NATS を使うなら Service::nats("myproj", "main", NATS_URL).await?
     service.handle("double", |_ctx, x: u32| async move { Ok(x * 2) });
     service.spawn(|ctx| async move {
         let y: u32 = ctx.call("main", "double", &21u32).await?;
@@ -44,7 +44,7 @@ async fn main() -> anyhow::Result<()> {
 | `emit_durable` | `on_durable_event` | 全サービス | 起動後に届く |
 
 - `call` の待ち時間は10秒。長い処理は `call_timeout` を使う。`Timeout` は「実行されたか分からない」。
-- NATS を複数のプロジェクトで共有するなら、全サービスで `service.prefix("プロジェクト名")` を指定する(既定は `nekobus`)。値が違うサービスには届かない。
+- `Service::nats` の1つ目の引数は、NATS 上の名前の先頭に付けるプロジェクト名。値が違うサービスには届かない。
 - `ordered_jobs()` でジョブを届いた順に1件ずつ処理する。
 - `Service::add` で部品(`Module`)を載せる。
 - プロセス内通信では何も保存しない。

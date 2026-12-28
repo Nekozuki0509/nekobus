@@ -60,14 +60,21 @@ impl Service {
         Self { ctx: Ctx { node, transport: Transport::Local(bus.clone()) }, tasks: Vec::new() }
     }
 
+    /// `prefix` は NATS 上の名前の先頭に付けるプロジェクト名。同じ値のサービス同士だけがやり取りできる。
+    ///
+    /// # Panics
+    /// `prefix` が英数字・`_`・`-` 以外を含む場合と、`_event` で終わる場合。
     #[cfg(feature = "nats")]
-    pub async fn nats(name: &str, url: &str) -> anyhow::Result<Self> {
-        Ok(Self::from_client(name, async_nats::connect(url).await?))
+    pub async fn nats(prefix: &str, name: &str, url: &str) -> anyhow::Result<Self> {
+        Ok(Self::from_client(prefix, name, async_nats::connect(url).await?))
     }
 
+    /// 接続済みのクライアントを使う。引数と panic の条件は [`Service::nats`] と同じ。
     #[cfg(feature = "nats")]
-    pub fn from_client(name: &str, client: async_nats::Client) -> Self {
-        Self { ctx: Ctx { node: Node::new(name), transport: Transport::Nats(client) }, tasks: Vec::new() }
+    pub fn from_client(prefix: &str, name: &str, client: async_nats::Client) -> Self {
+        crate::nats::check_prefix(prefix);
+        let transport = Transport::Nats { client, prefix: prefix.into() };
+        Self { ctx: Ctx { node: Node::new(name), transport }, tasks: Vec::new() }
     }
 
     pub fn ctx(&self) -> Ctx {
@@ -90,17 +97,6 @@ impl Service {
         Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
         self.tasks.push(Box::new(move |ctx| f(ctx).boxed()));
-        self
-    }
-
-    /// NATS 上の名前の先頭に付けるプロジェクト名。既定は [`crate::DEFAULT_PREFIX`]。
-    /// 同じ値のサービス同士だけがやり取りできる。何かを送る前に指定する。
-    /// プロセス内通信では使わない。
-    ///
-    /// # Panics
-    /// 英数字・`_`・`-` 以外を含む場合、`_event` で終わる場合、2回指定した場合。
-    pub fn prefix(&mut self, prefix: &str) -> &mut Self {
-        self.ctx.node.set_prefix(prefix);
         self
     }
 
@@ -198,8 +194,8 @@ impl Service {
 
         // 受信ループは終わったら異常。部品の処理は Ok なら終わってよい。
         #[cfg(feature = "nats")]
-        if let Transport::Nats(client) = &ctx.transport {
-            for receive in crate::nats::subscribe(client.clone(), ctx.clone()).await? {
+        if let Transport::Nats { client, prefix } = &ctx.transport {
+            for receive in crate::nats::subscribe(client.clone(), prefix, ctx.clone()).await? {
                 set.spawn(async move {
                     receive.await?;
                     anyhow::bail!("receive loop ended")
