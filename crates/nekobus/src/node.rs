@@ -39,6 +39,7 @@ pub(crate) struct Registry {
 
 pub(crate) struct Node {
     pub name: String,
+    prefix: OnceLock<String>,
     pub registry: RwLock<Registry>,
     /// ジョブを届いた順に1件ずつ処理する
     pub ordered: AtomicBool,
@@ -53,10 +54,27 @@ impl Node {
         );
         Arc::new(Self {
             name: name.to_string(),
+            prefix: OnceLock::new(),
             registry: RwLock::default(),
             ordered: AtomicBool::new(false),
             queue: OnceLock::new(),
         })
+    }
+
+    pub fn set_prefix(&self, prefix: &str) {
+        assert!(
+            !prefix.is_empty()
+                && prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                // `x` のイベント用 stream と `x_event` のジョブ用 stream が同じ名前になる
+                && !prefix.ends_with("_event"),
+            "invalid prefix: {prefix}"
+        );
+        assert!(self.prefix.set(prefix.to_string()).is_ok(), "prefix set twice: {}", self.name);
+    }
+
+    #[cfg(feature = "nats")]
+    pub fn prefix(&self) -> &str {
+        self.prefix.get().map_or(crate::DEFAULT_PREFIX, String::as_str)
     }
 
     pub fn op(&self, op: &str) -> Option<Handler> {

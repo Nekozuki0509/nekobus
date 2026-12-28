@@ -28,6 +28,9 @@ pub use typed::{Event, Job, Rpc, ServiceName};
 
 pub const NATS_URL: &str = "nats://127.0.0.1:4222";
 
+/// [`Service::prefix`] を指定しないときの値。
+pub const DEFAULT_PREFIX: &str = "nekobus";
+
 /// 全サービスが起動時に自動で出すイベント。
 pub const SERVICE_STARTED: &str = "service.started";
 

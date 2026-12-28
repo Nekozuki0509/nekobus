@@ -1,4 +1,4 @@
-//! NATS での送受信。subject と中身の形式は、以前の共通ライブラリと同じ。
+//! NATS での送受信。subject と stream の名前は `Service::prefix` の値で始まる。
 
 use crate::codec;
 use std::{sync::atomic::Ordering, time::Duration};
@@ -19,13 +19,6 @@ use crate::{
     node::{JobHandler, JobOutcome, MAX_DELIVER, RETRY_DELAY, Reply},
 };
 
-const RPC_PREFIX: &str = "bots_call";
-const JOB_PREFIX: &str = "bots_job";
-const JOB_STREAM: &str = "bots_stream";
-const EVENT_PREFIX: &str = "bots_event";
-const DURABLE_EVENT_PREFIX: &str = "bots_devent";
-const DURABLE_EVENT_STREAM: &str = "bots_event_stream";
-
 type Loop = BoxFuture<'static, anyhow::Result<()>>;
 
 fn transport(e: impl std::fmt::Display) -> CallError {
@@ -34,6 +27,7 @@ fn transport(e: impl std::fmt::Display) -> CallError {
 
 pub(crate) async fn call(
     client: &Client,
+    prefix: &str,
     service: &str,
     op: &str,
     payload: Bytes,
@@ -42,7 +36,7 @@ pub(crate) async fn call(
     let label = format!("{service}.{op}");
     let request = Request::new().payload(payload).timeout(Some(timeout));
     let msg = client
-        .send_request(format!("{RPC_PREFIX}.{label}"), request)
+        .send_request(format!("{prefix}_call.{label}"), request)
         .await
         .map_err(|e| match e.kind() {
             RequestErrorKind::TimedOut => CallError::Timeout(label.clone()),
@@ -55,13 +49,14 @@ pub(crate) async fn call(
 
 pub(crate) async fn send(
     client: &Client,
+    prefix: &str,
     service: &str,
     op: &str,
     payload: Bytes,
 ) -> Result<(), CallError> {
     let js = jetstream::new(client.clone());
-    job_stream(&js).await.map_err(transport)?;
-    js.publish(format!("{JOB_PREFIX}.{service}.{op}"), payload)
+    job_stream(&js, prefix).await.map_err(transport)?;
+    js.publish(format!("{prefix}_job.{service}.{op}"), payload)
         .await
         .map_err(transport)?
         .await
@@ -69,19 +64,25 @@ pub(crate) async fn send(
     Ok(())
 }
 
-pub(crate) async fn emit(client: &Client, topic: &str, payload: Bytes) -> Result<(), CallError> {
-    client.publish(format!("{EVENT_PREFIX}.{topic}"), payload).await.map_err(transport)?;
+pub(crate) async fn emit(
+    client: &Client,
+    prefix: &str,
+    topic: &str,
+    payload: Bytes,
+) -> Result<(), CallError> {
+    client.publish(format!("{prefix}_event.{topic}"), payload).await.map_err(transport)?;
     client.flush().await.map_err(transport)
 }
 
 pub(crate) async fn emit_durable(
     client: &Client,
+    prefix: &str,
     topic: &str,
     payload: Bytes,
 ) -> Result<(), CallError> {
     let js = jetstream::new(client.clone());
-    durable_event_stream(&js).await.map_err(transport)?;
-    js.publish(format!("{DURABLE_EVENT_PREFIX}.{topic}"), payload)
+    durable_event_stream(&js, prefix).await.map_err(transport)?;
+    js.publish(format!("{prefix}_devent.{topic}"), payload)
         .await
         .map_err(transport)?
         .await
@@ -115,7 +116,7 @@ pub(crate) async fn subscribe(client: Client, ctx: Ctx) -> anyhow::Result<Vec<Lo
 
 async fn rpc_loop(client: Client, ctx: Ctx) -> anyhow::Result<Loop> {
     let name = ctx.name().to_string();
-    let prefix = format!("{RPC_PREFIX}.{name}.");
+    let prefix = format!("{}_call.{name}.", ctx.node.prefix());
     let mut sub = client.queue_subscribe(format!("{prefix}>"), name.clone()).await?;
 
     Ok(Box::pin(async move {
@@ -147,7 +148,7 @@ async fn event_loop(client: Client, ctx: Ctx, topics: Vec<String>) -> anyhow::Re
     // queue group なし = 全インスタンスに届く
     let mut subs = Vec::new();
     for topic in topics {
-        let sub = client.subscribe(format!("{EVENT_PREFIX}.{topic}")).await?;
+        let sub = client.subscribe(format!("{}_event.{topic}", ctx.node.prefix())).await?;
         subs.push(sub.map(move |m| (topic.clone(), m)));
     }
     let mut incoming = futures::stream::select_all(subs);
@@ -202,10 +203,11 @@ async fn process(msg: jetstream::Message, handlers: Vec<JobHandler>, ctx: Ctx, l
     }
 }
 
-async fn job_stream(js: &jetstream::Context) -> anyhow::Result<stream::Stream> {
+async fn job_stream(js: &jetstream::Context, prefix: &str) -> anyhow::Result<stream::Stream> {
+    let name = format!("{prefix}_stream");
     js.get_or_create_stream(stream::Config {
-        name: JOB_STREAM.to_string(),
-        subjects: vec![format!("{JOB_PREFIX}.>")],
+        name: name.clone(),
+        subjects: vec![format!("{prefix}_job.>")],
         // ack されたら消える = 誰か1人が処理するまで残るキュー
         retention: RetentionPolicy::WorkQueue,
         storage: StorageType::File,
@@ -214,13 +216,17 @@ async fn job_stream(js: &jetstream::Context) -> anyhow::Result<stream::Stream> {
         ..Default::default()
     })
     .await
-    .map_err(|e| anyhow::anyhow!("create stream {JOB_STREAM}: {e}"))
+    .map_err(|e| anyhow::anyhow!("create stream {name}: {e}"))
 }
 
-async fn durable_event_stream(js: &jetstream::Context) -> anyhow::Result<stream::Stream> {
+async fn durable_event_stream(
+    js: &jetstream::Context,
+    prefix: &str,
+) -> anyhow::Result<stream::Stream> {
+    let name = format!("{prefix}_event_stream");
     js.get_or_create_stream(stream::Config {
-        name: DURABLE_EVENT_STREAM.to_string(),
-        subjects: vec![format!("{DURABLE_EVENT_PREFIX}.>")],
+        name: name.clone(),
+        subjects: vec![format!("{prefix}_devent.>")],
         // その topic を購読している全サービスが ack するまで残る
         retention: RetentionPolicy::Interest,
         storage: StorageType::File,
@@ -229,15 +235,15 @@ async fn durable_event_stream(js: &jetstream::Context) -> anyhow::Result<stream:
         ..Default::default()
     })
     .await
-    .map_err(|e| anyhow::anyhow!("create stream {DURABLE_EVENT_STREAM}: {e}"))
+    .map_err(|e| anyhow::anyhow!("create stream {name}: {e}"))
 }
 
 async fn job_loop(client: Client, ctx: Ctx) -> anyhow::Result<Loop> {
     let name = ctx.name().to_string();
     let ordered = ctx.node.ordered.load(Ordering::Relaxed);
-    let prefix = format!("{JOB_PREFIX}.{name}.");
+    let prefix = format!("{}_job.{name}.", ctx.node.prefix());
     let js = jetstream::new(client);
-    let consumer: jetstream::consumer::PullConsumer = job_stream(&js)
+    let consumer: jetstream::consumer::PullConsumer = job_stream(&js, ctx.node.prefix())
         .await?
         .create_consumer(pull::Config {
             durable_name: Some(name.clone()),
@@ -282,10 +288,10 @@ async fn job_loop(client: Client, ctx: Ctx) -> anyhow::Result<Loop> {
 
 async fn durable_loop(client: Client, ctx: Ctx, topics: Vec<String>) -> anyhow::Result<Loop> {
     let name = ctx.name().to_string();
-    let prefix = format!("{DURABLE_EVENT_PREFIX}.");
+    let prefix = format!("{}_devent.", ctx.node.prefix());
     let js = jetstream::new(client);
     // サービスごとに1つの consumer。「なければ作成、あれば更新」なので topic を増やせる。
-    let consumer: jetstream::consumer::PullConsumer = durable_event_stream(&js)
+    let consumer: jetstream::consumer::PullConsumer = durable_event_stream(&js, ctx.node.prefix())
         .await?
         .create_consumer(pull::Config {
             durable_name: Some(name.clone()),

@@ -93,6 +93,17 @@ impl Service {
         self
     }
 
+    /// NATS 上の名前の先頭に付けるプロジェクト名。既定は [`crate::DEFAULT_PREFIX`]。
+    /// 同じ値のサービス同士だけがやり取りできる。何かを送る前に指定する。
+    /// プロセス内通信では使わない。
+    ///
+    /// # Panics
+    /// 英数字・`_`・`-` 以外を含む場合、`_event` で終わる場合、2回指定した場合。
+    pub fn prefix(&mut self, prefix: &str) -> &mut Self {
+        self.ctx.node.set_prefix(prefix);
+        self
+    }
+
     /// ジョブを届いた順に1件ずつ処理する。
     pub fn ordered_jobs(&mut self) -> &mut Self {
         self.ctx.node.ordered.store(true, Ordering::Relaxed);

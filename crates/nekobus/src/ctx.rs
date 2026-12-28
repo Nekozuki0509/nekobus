@@ -70,7 +70,7 @@ impl Ctx {
             }
             #[cfg(feature = "nats")]
             Transport::Nats(client) => {
-                decode(&crate::nats::call(client, service, op, payload, timeout).await?)
+                decode(&crate::nats::call(client, self.node.prefix(), service, op, payload, timeout).await?)
             }
         }
     }
@@ -98,7 +98,7 @@ impl Ctx {
                 Ok(())
             }
             #[cfg(feature = "nats")]
-            Transport::Nats(client) => crate::nats::send(client, service, op, payload).await,
+            Transport::Nats(client) => crate::nats::send(client, self.node.prefix(), service, op, payload).await,
         }
     }
 
@@ -111,7 +111,7 @@ impl Ctx {
                 Ok(())
             }
             #[cfg(feature = "nats")]
-            Transport::Nats(client) => crate::nats::emit(client, topic, payload).await,
+            Transport::Nats(client) => crate::nats::emit(client, self.node.prefix(), topic, payload).await,
         }
     }
 
@@ -124,7 +124,7 @@ impl Ctx {
                 Ok(())
             }
             #[cfg(feature = "nats")]
-            Transport::Nats(client) => crate::nats::emit_durable(client, topic, payload).await,
+            Transport::Nats(client) => crate::nats::emit_durable(client, self.node.prefix(), topic, payload).await,
         }
     }
 
