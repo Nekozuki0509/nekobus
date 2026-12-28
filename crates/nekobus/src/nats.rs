@@ -17,6 +17,7 @@ use futures::{StreamExt, future::BoxFuture};
 use crate::{
     CallError, Ctx,
     node::{JobHandler, JobOutcome, MAX_DELIVER, RETRY_DELAY, Reply},
+    report::{Severity, failed},
 };
 
 /// subject と stream の名前に使えるか確かめる。
@@ -151,7 +152,7 @@ async fn rpc_loop(client: Client, prefix: &str, ctx: Ctx) -> anyhow::Result<Loop
                 if let Ok(bytes) = codec::to_vec(&result)
                     && let Err(e) = client.publish(reply, bytes.into()).await
                 {
-                    eprintln!("[{label}] reply failed: {e}");
+                    tracing::warn!("[{label}] reply failed: {e}");
                 }
             });
         }
@@ -185,7 +186,7 @@ async fn event_loop(
                     match handler(ctx, payload).await {
                         JobOutcome::Done => {}
                         JobOutcome::Retry(e) | JobOutcome::Drop(e) => {
-                            eprintln!("[{label}] event failed: {e}")
+                            failed(&label, format_args!("event failed: {e}"), Severity::Error)
                         }
                     }
                 });
@@ -210,16 +211,16 @@ async fn process(msg: jetstream::Message, handlers: Vec<JobHandler>, ctx: Ctx, l
     let ack = match outcome {
         JobOutcome::Done => msg.ack().await,
         JobOutcome::Retry(e) => {
-            eprintln!("[{label}] failed, will retry: {e}");
+            failed(&label, format_args!("failed, will retry: {e}"), Severity::Warning);
             msg.ack_with(AckKind::Nak(Some(RETRY_DELAY))).await
         }
         JobOutcome::Drop(e) => {
-            eprintln!("[{label}] dropped: {e}");
+            failed(&label, format_args!("dropped: {e}"), Severity::Error);
             msg.ack_with(AckKind::Term).await
         }
     };
     if let Err(e) = ack {
-        eprintln!("[{label}] ack failed: {e}");
+        failed(&label, format_args!("ack failed: {e}"), Severity::Warning);
     }
 }
 
@@ -287,7 +288,7 @@ async fn job_loop(client: Client, prefix: &str, ctx: Ctx) -> anyhow::Result<Loop
             let msg = match msg {
                 Ok(m) => m,
                 Err(e) => {
-                    eprintln!("[{name}] job stream error: {e}");
+                    tracing::warn!("[{name}] job stream error: {e}");
                     continue;
                 }
             };
@@ -338,7 +339,7 @@ async fn durable_loop(
             let msg = match msg {
                 Ok(m) => m,
                 Err(e) => {
-                    eprintln!("[{name}] event stream error: {e}");
+                    tracing::warn!("[{name}] event stream error: {e}");
                     continue;
                 }
             };

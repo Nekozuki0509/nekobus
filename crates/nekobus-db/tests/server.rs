@@ -38,9 +38,10 @@ async fn module_user_sees_only_its_database() -> anyhow::Result<()> {
     assert_eq!(mine, Some(Row { n: 1 }));
 
     // 他のモジュールのデータベースは読めない
-    alpha.use_db("beta").await?;
-    let other: surrealdb::Result<Option<Row>> = alpha.select(("row", "secret")).await;
-    assert!(!matches!(other, Ok(Some(_))), "beta が読めた: {other:?}");
+    if alpha.use_db("beta").await.is_ok() {
+        let other: surrealdb::Result<Option<Row>> = alpha.select(("row", "secret")).await;
+        assert!(!matches!(other, Ok(Some(_))), "beta が読めた: {other:?}");
+    }
 
     assert!(config("wrong").connect("test", "alpha").await.is_err());
     Ok(())

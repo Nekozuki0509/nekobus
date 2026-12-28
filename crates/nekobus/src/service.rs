@@ -25,6 +25,13 @@ pub struct Service {
     tasks: Vec<Task>,
 }
 
+/// 終了する理由を伝えてから返す。
+async fn give_up(error: anyhow::Error) -> anyhow::Error {
+    tracing::error!("終了します: {error:#}");
+    crate::report::flush().await;
+    error
+}
+
 fn job_handler<Req, F, Fut>(f: F) -> JobHandler
 where
     Req: DeserializeOwned + Send + 'static,
@@ -183,12 +190,47 @@ impl Service {
         self
     }
 
+    /// `setup` で準備をしてから動かす。準備の失敗(DB に接続できないなど)も管理者に伝わる。
+    ///
+    /// ```no_run
+    /// # async fn f() -> anyhow::Result<()> {
+    /// nekobus::Service::local("bank")
+    ///     .run_with(async |service| {
+    ///         service.handle("double", |_, x: u32| async move { Ok(x * 2) });
+    ///         Ok(())
+    ///     })
+    ///     .await
+    /// # }
+    /// ```
+    pub async fn run_with(
+        mut self,
+        setup: impl AsyncFnOnce(&mut Self) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        crate::report::install(&self.ctx);
+        if let Err(e) = setup(&mut self).await {
+            return Err(give_up(e).await);
+        }
+        self.run().await
+    }
+
     pub async fn run(self) -> anyhow::Result<()> {
         self.run_until(std::future::pending()).await
     }
 
     /// `stop` が終わるまで動かす。
     pub async fn run_until(self, stop: impl Future<Output = ()>) -> anyhow::Result<()> {
+        crate::report::install(&self.ctx);
+        let result = self.drive(stop).await;
+        match result {
+            Ok(()) => {
+                crate::report::flush().await;
+                Ok(())
+            }
+            Err(e) => Err(give_up(e).await),
+        }
+    }
+
+    async fn drive(self, stop: impl Future<Output = ()>) -> anyhow::Result<()> {
         let Self { ctx, tasks } = self;
         let mut set = JoinSet::new();
 

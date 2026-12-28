@@ -13,7 +13,10 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use tokio::sync::mpsc;
 
-use crate::{CallError, Ctx};
+use crate::{
+    CallError, Ctx,
+    report::{Severity, failed},
+};
 
 pub(crate) type Reply = Result<Vec<u8>, String>;
 pub(crate) type Handler = Arc<dyn Fn(Ctx, Bytes) -> BoxFuture<'static, Reply> + Send + Sync>;
@@ -89,8 +92,12 @@ impl Node {
             for attempt in 1..=MAX_DELIVER {
                 match handler(ctx.clone(), payload.clone()).await {
                     JobOutcome::Done => return,
-                    JobOutcome::Drop(e) => return eprintln!("[{label}] dropped: {e}"),
-                    JobOutcome::Retry(e) => eprintln!("[{label}] failed ({attempt}): {e}"),
+                    JobOutcome::Drop(e) => {
+                        return failed(&label, format_args!("dropped: {e}"), Severity::Error);
+                    }
+                    JobOutcome::Retry(e) => {
+                        failed(&label, format_args!("failed, will retry: {e}"), Severity::Warning)
+                    }
                 }
                 if attempt < MAX_DELIVER {
                     tokio::time::sleep(RETRY_DELAY).await;

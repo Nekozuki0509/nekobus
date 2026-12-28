@@ -4,7 +4,7 @@ use crate::codec;
 use bytes::Bytes;
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{CallError, LocalBus, node::Node};
+use crate::{CallError, LocalBus, Report, SERVICE_REPORT, Severity, node::Node};
 
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -128,6 +128,11 @@ impl Ctx {
         }
     }
 
+    /// 警告やエラーではないことを、管理者に伝える。警告とエラーは `tracing::warn!` と `tracing::error!` を使う。
+    pub async fn notify(&self, text: impl Into<String>) -> Result<(), CallError> {
+        self.emit_durable(SERVICE_REPORT, &Report::new(self, Severity::Info, text.into(), 0)).await
+    }
+
     fn emit_local(&self, bus: &LocalBus, topic: &str, payload: Bytes, durable: bool) {
         for node in bus.nodes() {
             let handlers = {
@@ -146,7 +151,9 @@ impl Ctx {
                         use crate::node::JobOutcome::{Done, Drop, Retry};
                         match handler(ctx, payload).await {
                             Done => {}
-                            Retry(e) | Drop(e) => eprintln!("[{label}] event failed: {e}"),
+                            Retry(e) | Drop(e) => {
+                                crate::report::failed(&label, format_args!("event failed: {e}"), Severity::Error)
+                            },
                         }
                     });
                 }

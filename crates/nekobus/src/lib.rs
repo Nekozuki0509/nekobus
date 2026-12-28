@@ -9,6 +9,8 @@
 //!
 //! プロセス内通信では何も保存しないので、プロセスを落とすと未処理分は消える。
 //! NATS を使う場合は JetStream を有効にする: `nats-server -a 127.0.0.1 -js -sd ./nats-data`
+//!
+//! `tracing` の警告とエラー、パニックは、[`SERVICE_REPORT`] のイベントとしても流れる。
 
 mod codec;
 mod ctx;
@@ -17,12 +19,14 @@ mod local;
 #[cfg(feature = "nats")]
 mod nats;
 mod node;
+mod report;
 mod service;
 mod typed;
 
 pub use ctx::Ctx;
 pub use error::CallError;
 pub use local::LocalBus;
+pub use report::{Report, SERVICE_REPORT, Severity};
 pub use service::{Module, Service};
 pub use typed::{Event, Job, Rpc, ServiceName};
 

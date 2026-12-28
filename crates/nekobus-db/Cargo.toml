@@ -1,14 +1,18 @@
 [package]
 name = "nekobus-db"
-description = "モジュールごとの SurrealDB への接続"
+description = "モジュールごとの SurrealDB への接続と、テーブルの読み書き"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+futures.workspace = true
+nekobus-db-macros = { path = "../nekobus-db-macros" }
 serde.workspace = true
 surrealdb = "4.1"
+tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

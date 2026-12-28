@@ -6,7 +6,7 @@
 |---|---|
 | `nekobus` | `Service` / `Ctx`。NATS とプロセス内通信を同じ書き方で使う |
 | `nekobus-state` | `Var<T>`(メモリ上の状態)と `Shared<T>`(TOML の設定) |
-| `nekobus-db` | モジュールごとの SurrealDB への接続 |
+| `nekobus-db` | モジュールごとの SurrealDB への接続と、テーブルの読み書き |
 
 ```toml
 [dependencies]
@@ -82,6 +82,29 @@ let y = ctx.request(&Double(21)).await?; // u32
 | `Job` | `submit` | `serve_job` | `send` / `handle_job` |
 | `Event` | `publish` | `subscribe` | `emit` / `on_event`(`DURABLE = true` なら `emit_durable` / `on_durable_event`) |
 
+### 警告とエラーを管理者に知らせる
+
+`tracing::warn!`、`tracing::error!`、パニック、`run` の終了理由は、stderr に出るほか、永続イベント `SERVICE_REPORT`(中身は `Report`)としても流れる。nekocord の `Host::report_to` を使うと、Discord に投稿される。
+
+```rust,ignore
+Service::nats("myproj", "bank", &nats_url()).await?
+    .run_with(async |service| {
+        // ここの失敗(DB に接続できないなど)も伝わる
+        db::DB.connect("myproj", service.name()).await?;
+        service.serve(..);
+        Ok(())
+    })
+    .await
+
+tracing::error!("残高が合いません");     // 警告とエラー
+ctx.notify("月次の集計が終わりました").await?; // それ以外で伝えたいこと
+```
+
+- 同じ内容は10分に1回、全体では1分に10件まで。省いた件数は後で伝える。
+- NATS につながらない間は届かない(stderr には出る)。
+- stderr に出す範囲は `RUST_LOG` で変えられる。知らせる範囲は変わらない。
+- `tracing` の subscriber を自分で設定すると、パニックと `notify` 以外は届かない。
+
 ## 状態・設定
 
 ```rust,ignore
@@ -94,15 +117,98 @@ CONFIG.update(|c| c.name = "x".into())?; // 保存してから反映
 
 ## DB
 
-プロジェクト名を Namespace、モジュール名を、データベース名とそのデータベース専用のユーザー名にする。返るのは SurrealDB のクライアントそのもの。
+プロジェクト名を Namespace、モジュール名を、データベース名とそのデータベース専用のユーザー名にする。テーブルは構造体で定義する。
 
 ```toml
 nekobus-db = { git = "https://github.com/Nekozuki0509/nekobus" }
 ```
 
 ```rust,ignore
-let db = nekobus_db::connect("myproj", "werewolf").await?;
+use nekobus_db::{Database, Link, Table, record, value};
+
+#[record(table = "account", index(guild, balance))] // table を省くと構造体の名前(snake_case)
+#[derive(Debug, Clone, Default)]
+pub struct Account {
+    #[key]
+    pub user: String,
+    #[unique]
+    pub name: Option<String>,
+    #[index]
+    pub balance: u64,
+    #[default(0)]
+    pub debt: u64,
+    pub guild: Option<Link<Guild>>, // 他のテーブルへの参照
+    pub history: Vec<Entry>,
+}
+
+#[value] // 列の中に入れる構造体。中身のない enum にも使える
+#[derive(Debug, Clone, Default)]
+pub struct Entry { pub reason: String, pub amount: i64 }
+
+pub static DB: Database = Database::new().table::<Account>().table::<Guild>();
+pub static ACCOUNTS: Table<Account> = Table::new(&DB);
+
+DB.connect("myproj", "bank").await?; // 起動時に1回。テーブル、列、索引の定義も適用する
 ```
+
+### 1行ずつ
+
+```rust,ignore
+ACCOUNTS.get(user).await?;                              // Option<Account>
+ACCOUNTS.create(account).await?;                        // 主キーが同じ行があればエラー
+ACCOUNTS.insert([a, b]).await?;                         // まとめて作る
+ACCOUNTS.put(account).await?;                           // なければ作り、あれば上書き
+ACCOUNTS.update(user, |a| a.balance += 10).await?;      // 読んで変えて書く。行がなければ None
+ACCOUNTS.upsert(user, |a| a.balance += 10).await?;      // 行がなければ Default から作る
+ACCOUNTS.delete(user).await?;                           // 消した行
+```
+
+`update` と `upsert` は、同時に書かれたら読み直してやり直すので、足し算が失われない。やり直すと渡した処理も再び呼ばれる。
+
+### 検索、集計、まとめて変更
+
+```rust,ignore
+ACCOUNTS.filter(Account::BALANCE.gt(100).and(Account::NAME.is_some()))
+    .order_desc(Account::BALANCE).limit(10).await?;     // Vec<Account>
+ACCOUNTS.filter(Account::DEBT.gt(0))
+    .set(Account::DEBT, Account::DEBT + 10).await?;     // 変えた後の行
+ACCOUNTS.filter(Account::BALANCE.eq(0)).delete().await?; // 消した行
+ACCOUNTS.all().select((Account::USER, Account::BALANCE)).await?; // Vec<(String, u64)>
+ACCOUNTS.all().sum(Account::BALANCE).await?;            // count / avg / min / max / exists / first も
+ACCOUNTS.all().group_by(Account::DEBT).select((count(), Account::BALANCE.sum())).await?;
+ACCOUNTS.all().fetch(Account::GUILD).await?;            // 参照先も読む。`account.guild` の `value()` で取り出す
+```
+
+- 比較: `eq ne gt ge lt le one_of`、`Option`: `is_none is_some`、配列: `has len`、文字列: `contains starts_with ends_with lowercase`。`and`、`or`、`!` でつなぐ。
+- 用意のない条件は `raw("string::len(name) > $n").bind("n", 5)`、文全体なら `DB.query("..")?`。
+
+### トランザクション
+
+```rust,ignore
+DB.transaction(async |tx| {
+    let accounts = ACCOUNTS.on(tx);
+    accounts.upsert(from, |a| a.balance -= 10).await?;
+    accounts.upsert(to, |a| a.balance += 10).await?;
+    Ok(())
+}).await?;
+```
+
+`Err` を返すと全部取り消す。ぶつかると最初からやり直すので、中で送信などをしない。
+
+### 主キー、関係、変更の監視
+
+- 主キーは `String`、`Uuid`、整数。複数の項目に `#[key]` を付けると組み合わせになり、`get((guild, user))` のように渡す。`#[key(auto)] pub id: String` は、空のまま `create` すると DB が決める。
+- `#[from]` と `#[to]` を付けた `Link` があると、2つの行をつなぐテーブルになる。端の行を消すと、つながりも消える。
+- `ACCOUNTS.live().await?` は、これから起きる変更(`Change::Created` など)のストリーム。
+
+### 構造体を変えたとき
+
+- 列を足す: `Option` にするか `#[default(..)]` を付ける。今ある行にも入る。
+- 列を消す: DB のデータは残し、警告だけを出す。消す SQL は警告に書いてある。
+- 型を変える: 今ある値が全部合えばそのまま変わる。合わなければ起動時にエラーになり、データは変えない。`#[convert("<int>$value", 0)]` で変換方法と、できないときの値を決める。
+- 構造体で書けない定義は `Database::new().schema("DEFINE ..")`。
+
+### 接続の設定
 
 接続先は環境変数 `NEKOBUS_DB_URL`(既定 `ws://127.0.0.1:8000`)、`NEKOBUS_DB_PASSWORD`。設定ファイルから読むなら `nekobus_db::Config` を使う。
 
@@ -116,7 +222,7 @@ USE DB werewolf;
 DEFINE USER werewolf ON DATABASE PASSWORD '...' ROLES EDITOR;
 ```
 
-型に `SurrealValue` を derive するときは `#[surreal(crate = "nekobus_db::surrealdb::types")]` を付ける。
+`DB.client()?` は SDK のクライアント。SDK 用の型に `SurrealValue` を derive するときは `#[surreal(crate = "nekobus_db::surrealdb::types")]` を付ける。
 
 ## テスト
 
