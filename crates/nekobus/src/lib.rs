@@ -10,6 +10,7 @@
 //! プロセス内通信では何も保存しないので、プロセスを落とすと未処理分は消える。
 //! NATS を使う場合は JetStream を有効にする: `nats-server -a 127.0.0.1 -js -sd ./nats-data`
 
+mod codec;
 mod ctx;
 mod error;
 mod local;

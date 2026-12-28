@@ -1,5 +1,6 @@
 use std::{sync::Arc, sync::atomic::Ordering};
 
+use crate::codec;
 use bytes::Bytes;
 use futures::{FutureExt, future::BoxFuture};
 use serde::{Serialize, de::DeserializeOwned};
@@ -34,7 +35,7 @@ where
     Arc::new(move |ctx, payload: Bytes| {
         let f = f.clone();
         Box::pin(async move {
-            let req: Req = match postcard::from_bytes(&payload) {
+            let req: Req = match codec::from_slice(&payload) {
                 Ok(r) => r,
                 Err(e) => return JobOutcome::Drop(format!("bad request: {e}")),
             };
@@ -111,9 +112,9 @@ impl Service {
             let f = f.clone();
             Box::pin(async move {
                 let req: Req =
-                    postcard::from_bytes(&payload).map_err(|e| format!("bad request: {e}"))?;
+                    codec::from_slice(&payload).map_err(|e| format!("bad request: {e}"))?;
                 let resp = f(ctx, req).await.map_err(|e| format!("{e:#}"))?;
-                postcard::to_allocvec(&resp).map_err(|e| format!("encode failed: {e}"))
+                codec::to_vec(&resp).map_err(|e| format!("encode failed: {e}"))
             })
         });
         let old = self.ctx.node.registry.write().unwrap().ops.insert(op.to_string(), handler);

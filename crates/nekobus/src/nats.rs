@@ -1,5 +1,6 @@
 //! NATS での送受信。subject と中身の形式は、以前の共通ライブラリと同じ。
 
+use crate::codec;
 use std::{sync::atomic::Ordering, time::Duration};
 
 use async_nats::{
@@ -131,7 +132,7 @@ async fn rpc_loop(client: Client, ctx: Ctx) -> anyhow::Result<Loop> {
                     Some(h) => h(ctx, msg.payload).await,
                     None => Err(format!("unknown op: {label}")),
                 };
-                if let Ok(bytes) = postcard::to_allocvec(&result)
+                if let Ok(bytes) = codec::to_vec(&result)
                     && let Err(e) = client.publish(reply, bytes.into()).await
                 {
                     eprintln!("[{label}] reply failed: {e}");

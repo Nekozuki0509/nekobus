@@ -1,5 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
+use crate::codec;
 use bytes::Bytes;
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -22,13 +23,13 @@ pub struct Ctx {
 }
 
 pub(crate) fn encode(value: &impl Serialize) -> Result<Bytes, CallError> {
-    postcard::to_allocvec(value)
+    codec::to_vec(value)
         .map(Bytes::from)
         .map_err(|e| CallError::Codec(e.to_string()))
 }
 
 pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, CallError> {
-    postcard::from_bytes(bytes).map_err(|e| CallError::Codec(e.to_string()))
+    codec::from_slice(bytes).map_err(|e| CallError::Codec(e.to_string()))
 }
 
 impl Ctx {

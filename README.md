@@ -6,6 +6,7 @@
 |---|---|
 | `nekobus` | `Service` / `Ctx`。NATS とプロセス内通信を同じ書き方で使う |
 | `nekobus-state` | `Var<T>`(メモリ上の状態)と `Shared<T>`(TOML の設定) |
+| `nekobus-db` | モジュールごとの SurrealDB への接続 |
 
 ```toml
 [dependencies]
@@ -16,6 +17,8 @@ nekobus-state = { git = "https://github.com/Nekozuki0509/nekobus" }
 ```
 
 ## 通信
+
+中身は MessagePack で送る。serde の型ならそのまま使え、`serde_json::Value` や `flatten` も送れる。項目を足すときは `#[serde(default)]` を付ける。
 
 ```rust,ignore
 use nekobus::{NATS_URL, Service};
@@ -55,10 +58,38 @@ let name = CONFIG.get().name.clone();
 CONFIG.update(|c| c.name = "x".into())?; // 保存してから反映
 ```
 
+## DB
+
+モジュール名を、データベース名とそのデータベース専用のユーザー名にする。返るのは SurrealDB のクライアントそのもの。
+
+```toml
+nekobus-db = { git = "https://github.com/Nekozuki0509/nekobus" }
+```
+
+```rust,ignore
+let db = nekobus_db::connect("werewolf").await?;
+```
+
+接続先は環境変数 `NEKOBUS_DB_URL`(既定 `ws://127.0.0.1:8000`)、`NEKOBUS_DB_NS`(既定 `neko`)、`NEKOBUS_DB_PASSWORD`。設定ファイルから読むなら `nekobus_db::Config` を使う。
+
+モジュールを足すときは、root で一度だけユーザーを作る(名前に `-` があるときは `` ` `` で囲む)。
+
+```sql
+DEFINE NAMESPACE IF NOT EXISTS neko;
+USE NS neko;
+DEFINE DATABASE IF NOT EXISTS werewolf;
+USE DB werewolf;
+DEFINE USER werewolf ON DATABASE PASSWORD '...' ROLES EDITOR;
+```
+
+型に `SurrealValue` を derive するときは `#[surreal(crate = "nekobus_db::surrealdb::types")]` を付ける。
+
 ## テスト
 
 ```sh
 cargo test
 nats-server -a 127.0.0.1 -js -sd ./nats-data &
 NEKOBUS_TEST_NATS=nats://127.0.0.1:4222 cargo test
+# DB: `surreal start --user root --pass root memory` を起動してから
+NEKOBUS_TEST_DB=ws://127.0.0.1:8000 cargo test -p nekobus-db
 ```
