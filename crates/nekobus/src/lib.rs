@@ -28,51 +28,53 @@ pub use error::CallError;
 pub use local::LocalBus;
 /// 自分の型から、他のモジュールに見せる型への `From` を作る。
 ///
-/// 同じ名前の項目はそのまま写す。型が違っても `Into` があれば変換する(`u32` → `u64` など)。
+/// 同じ名前の項目を写し、見せる型にない項目は渡さない。型が違っても `Into` があれば変換する(`u32` → `u64` など)。
 ///
 /// ```
-/// use nekobus::Share;
+/// mod common {
+///     /// 他のモジュールに見せる型
+///     #[derive(nekobus::Shared)]
+///     pub struct Balance { pub amount: u64, pub debt: u64, pub can_borrow: bool }
+/// }
 ///
-/// // 他のモジュールに見せる型
-/// pub struct Balance { pub amount: u64, pub debt: u64, pub can_borrow: bool }
-///
-/// #[derive(Share)]
-/// #[share(Balance, can_borrow = |a| a.can_borrow())] // 計算して入れる項目
+/// #[derive(nekobus::Share)]
+/// #[share(common::Balance, can_borrow = |a| a.can_borrow())] // 計算して入れる項目
 /// struct Account {
 ///     debt: u32,
 ///     #[share(amount)] // 名前が違う項目
 ///     balance: u64,
-///     #[share(skip)] // 渡さない項目
-///     memo: String,
+///     memo: String, // Balance にないので渡さない
 /// }
 /// impl Account {
 ///     fn can_borrow(&self) -> bool { self.debt == 0 }
 /// }
 ///
-/// let shown: Balance = Account { debt: 0, balance: 5, memo: "内緒".into() }.into();
+/// # fn main() {
+/// let shown: common::Balance = Account { debt: 0, balance: 5, memo: "内緒".into() }.into();
 /// assert_eq!((shown.amount, shown.debt, shown.can_borrow), (5, 0, true));
+/// # }
 /// ```
 ///
-/// 見せる型にない項目があると、コンパイルエラーになる。
+/// 見せる型の項目を埋められないと、コンパイルエラーになる。
 ///
-/// ```compile_fail,E0560
-/// struct Balance { amount: u64 }
+/// ```compile_fail
+/// mod common {
+///     #[derive(nekobus::Shared)]
+///     pub struct Balance { pub amount: u64, pub debt: u64 }
+/// }
 /// #[derive(nekobus::Share)]
-/// #[share(Balance)]
-/// struct Account { amount: u64, memo: String }
-/// ```
-///
-/// 見せる型の項目が足りないときも同じ。
-///
-/// ```compile_fail,E0063
-/// struct Balance { amount: u64, debt: u64 }
-/// #[derive(nekobus::Share)]
-/// #[share(Balance)]
+/// #[share(common::Balance)]
 /// struct Account { amount: u64 }
+/// # fn main() {}
 /// ```
 ///
+/// 同じ名前でも渡したくない項目には `#[share(skip)]` を付け、代わりの値を計算して入れる。
 /// 中身のない enum にも使える。名前が違う variant には `#[share(名前)]` を付ける。
 pub use nekobus_macros::Share;
+/// 他のモジュールに見せる型に付ける印。[`macro@Share`] の変換先にできる。
+pub use nekobus_macros::Shared;
+#[doc(hidden)]
+pub use nekobus_macros::__share;
 pub use report::{Report, SERVICE_REPORT, Severity};
 pub use service::{Module, Service};
 pub use typed::{Event, Job, Rpc, ServiceName};

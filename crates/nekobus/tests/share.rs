@@ -1,12 +1,14 @@
-use nekobus::Share;
+use nekobus::{Share, Shared};
 
 mod shown {
-    #[derive(Debug, PartialEq)]
+    use super::Shared;
+
+    #[derive(Debug, PartialEq, Shared)]
     pub enum Rank {
         Normal,
         Vip,
     }
-    #[derive(Debug, PartialEq)]
+    #[derive(Debug, PartialEq, Shared)]
     pub struct Balance {
         pub user: u64,
         pub amount: u64,
@@ -34,8 +36,30 @@ struct Account {
     rank: Rank,
     names: Vec<String>,
     r#type: &'static str,
-    #[share(skip)]
     _memo: String,
+}
+
+/// 同じ名前の型があっても、フォルダが違えば混ざらない。`pub use` や別名を通しても使える。
+mod other {
+    mod rpc {
+        #[derive(Debug, PartialEq, nekobus::Shared)]
+        pub struct Balance {
+            pub user: String,
+        }
+    }
+    pub use rpc::*;
+}
+use other::Balance as Other;
+
+#[derive(Share)]
+#[share(Other, user = |s| s.user.to_string())]
+struct Small {
+    user: u32,
+}
+
+#[test]
+fn renamed_and_computed_over_the_same_name() {
+    assert_eq!(Other::from(Small { user: 3 }), Other { user: "3".into() });
 }
 
 #[test]

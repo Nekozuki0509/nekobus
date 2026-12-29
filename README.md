@@ -87,6 +87,12 @@ let y = ctx.request(&Double(21)).await?; // u32
 DB の行などの内部の型は他のモジュールに渡さず、見せる分だけの型に写す。
 
 ```rust,ignore
+// 見せる型(common に置く)には、変換先にできる印を付ける
+#[derive(Serialize, Deserialize, nekobus::Shared)]
+pub struct Balance { pub user: u64, pub amount: u64, pub can_borrow: bool }
+```
+
+```rust,ignore
 use nekobus::Share;
 
 #[record]
@@ -97,14 +103,13 @@ pub struct Account {
     pub user: u64,       // 同じ名前なら何も書かない
     #[share(amount)]
     pub balance: u64,    // 名前が違う
-    #[share(skip)]
-    pub memo: String,    // 渡さない
+    pub memo: String,    // Balance にないので渡さない
 }
 
 let shown: Balance = account.into();
 ```
 
-片方にしかない項目があるとコンパイルエラーになる。`Option` や `Vec` の中身の変換は、計算して入れる。変換先は1つだけで、2つ目からは `From` を手で書く。中身のない enum にも使える。
+見せる型の項目を埋められないと、コンパイルエラーになる。同じ名前でも渡したくない項目には `#[share(skip)]` を付ける。`Option` や `Vec` の中身の変換は、計算して入れる。変換先は1つだけで、2つ目からは `From` を手で書く。中身のない enum にも使える。
 
 ### 警告とエラーを管理者に知らせる
 
