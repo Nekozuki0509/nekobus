@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use nekobus::{LocalBus, Report, SERVICE_REPORT, Service, Severity};
+use nekobus::{CallError, LocalBus, Report, SERVICE_REPORT, Service, Severity};
 use tokio::{sync::mpsc, time::timeout};
 
 #[tokio::test(flavor = "multi_thread")]
@@ -16,6 +16,9 @@ async fn problems_reach_the_receiver() {
         }
         Ok(())
     });
+    worker.handle("fail", |_, (): ()| async move {
+        Err::<(), _>(anyhow::anyhow!("原因").context("外側"))
+    });
     let ctx = worker.ctx();
 
     let mut admin = Service::on_bus(&bus, "admin");
@@ -27,7 +30,7 @@ async fn problems_reach_the_receiver() {
         tracing::warn!(n = 1, "準備中");
         tracing::info!("これは送らない");
         service.spawn(|_| async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
             anyhow::bail!("もうだめ")
         });
         Ok(())
@@ -47,6 +50,12 @@ async fn problems_reach_the_receiver() {
     assert!(ctx.call::<()>("worker", "panic", &()).await.is_err());
     let (severity, text) = next().await;
     assert!(severity == Severity::Error && text.contains("ぱにっく"), "{text}");
+
+    // ハンドラの Err は、呼んだ側に返すほか、受けた側からも届く
+    let e = ctx.call::<()>("worker", "fail", &()).await.unwrap_err();
+    assert_eq!(e, CallError::Internal("worker.fail: 外側: 原因".into()));
+    let (severity, text) = next().await;
+    assert!(severity == Severity::Error && text.starts_with("[worker.fail] 外側: 原因"), "{text}");
 
     // 終わる前に、理由が届く
     assert_eq!(run.await.unwrap().unwrap_err().to_string(), "もうだめ");

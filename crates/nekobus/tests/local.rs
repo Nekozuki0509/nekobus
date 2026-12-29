@@ -17,7 +17,7 @@ async fn call_self_and_other() {
 
     let ctx = a.ctx();
     assert_eq!(ctx.call::<u32>("a", "double", &21u32).await, Ok(42));
-    assert!(matches!(ctx.call::<()>("b", "fail", &()).await, Err(CallError::Remote(e)) if e.contains("boom")));
+    assert!(matches!(ctx.call::<()>("b", "fail", &()).await, Err(CallError::Internal(e)) if e.contains("boom")));
     assert!(matches!(ctx.call::<()>("none", "x", &()).await, Err(CallError::Unreachable(_))));
     let slow = ctx.call_timeout::<()>("b", "slow", &(), Duration::from_millis(20)).await;
     assert!(matches!(slow, Err(CallError::Timeout(_))));

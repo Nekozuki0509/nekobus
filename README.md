@@ -88,6 +88,28 @@ let y = ctx.request(&Double(21)).await?; // u32
 | `Job` | `submit` | `serve_job` | `send` / `handle_job` |
 | `Event` | `publish` | `subscribe` | `emit` / `on_event`(`DURABLE = true` なら `emit_durable` / `on_durable_event`) |
 
+### エラーを返す
+
+呼び出し元が原因のことは返事の型に入れ、サービス側の問題は `Err`(`?`)で返す。
+
+```rust,ignore
+#[derive(Serialize, Deserialize, Rpc)]
+#[rpc(Name::Bank -> Result<Balance, Refusal>)]
+struct Withdraw { user: u64, amount: u64 }
+
+#[derive(Debug, Serialize, Deserialize)]
+enum Refusal { NotFound, NotEnoughBalance { balance: u64 } }
+
+match ctx.request(&withdraw).await {
+    Ok(Ok(balance)) => {}                // 成功
+    Ok(Err(refusal)) => {}               // 断られた。型で分けられる
+    Err(CallError::Internal(text)) => {} // 相手の中の問題(DB の失敗など)。text は人が読むためのもの
+    Err(e) => {}                         // 相手が止まっている、時間切れ、通信の失敗
+}
+```
+
+`Internal` になるものは、受けた側のログと管理者への知らせにも出る。`Timeout` は、実行されたかどうか分からない。
+
 ### 自分の型から、見せる型に変換する
 
 DB の行などの内部の型は他のモジュールに渡さず、見せる分だけの型に写す。

@@ -131,13 +131,18 @@ impl Service {
         Fut: Future<Output = anyhow::Result<Resp>> + Send + 'static,
     {
         let f = Arc::new(f);
+        let label = format!("{}.{op}", self.name());
         let handler: Handler = Arc::new(move |ctx, payload: Bytes| {
-            let f = f.clone();
+            let (f, label) = (f.clone(), label.clone());
             Box::pin(async move {
-                let req: Req =
-                    codec::from_slice(&payload).map_err(|e| format!("bad request: {e}"))?;
-                let resp = f(ctx, req).await.map_err(|e| format!("{e:#}"))?;
-                codec::to_vec(&resp).map_err(|e| format!("encode failed: {e}"))
+                let reply = async {
+                    let req: Req =
+                        codec::from_slice(&payload).map_err(|e| format!("bad request: {e}"))?;
+                    let resp = f(ctx, req).await.map_err(|e| format!("{e:#}"))?;
+                    codec::to_vec(&resp).map_err(|e| format!("encode failed: {e}"))
+                };
+                // 呼び出し元が無視しても気付けるように、こちら側でも知らせる
+                reply.await.inspect_err(|e| tracing::error!("[{label}] {e}"))
             })
         });
         let old = self.ctx.node.registry.write().unwrap().ops.insert(op.to_string(), handler);

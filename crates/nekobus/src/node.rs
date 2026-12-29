@@ -81,8 +81,8 @@ impl Node {
         let task = tokio::spawn(handler(ctx, payload));
         match tokio::time::timeout(timeout, task).await {
             Err(_) => Err(CallError::Timeout(label)),
-            Ok(Err(e)) => Err(CallError::Remote(format!("{label}: {e}"))),
-            Ok(Ok(reply)) => reply.map_err(|e| CallError::Remote(format!("{label}: {e}"))),
+            Ok(Err(e)) => Err(CallError::Internal(format!("{label}: {e}"))),
+            Ok(Ok(reply)) => reply.map_err(|e| CallError::Internal(format!("{label}: {e}"))),
         }
     }
 

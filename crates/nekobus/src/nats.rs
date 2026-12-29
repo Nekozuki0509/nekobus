@@ -56,7 +56,7 @@ pub(crate) async fn call(
             _ => CallError::Transport(format!("{label}: {e}")),
         })?;
     let reply: Reply = crate::ctx::decode(&msg.payload)?;
-    reply.map_err(|e| CallError::Remote(format!("{label}: {e}")))
+    reply.map_err(|e| CallError::Internal(format!("{label}: {e}")))
 }
 
 pub(crate) async fn send(
