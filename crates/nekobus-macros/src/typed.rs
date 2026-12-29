@@ -82,13 +82,38 @@ pub fn expand(kind: Kind, item: DeriveInput) -> Result<Tokens> {
     };
     Ok(match kind {
         Kind::Rpc => {
-            let res = res.map_or_else(|| quote!(()), |r| quote!(#r));
+            let res = res.unwrap_or_else(|| syn::parse_quote!(()));
+            let body = match refusable(&res) {
+                // 断る理由は、`?` で返せて、後から型で取り出せる
+                Some((ok, refusal)) => quote! {
+                    type Ok = #ok;
+                    fn settle(result: ::nekobus::__private::Result<#ok>) -> ::nekobus::__private::Result<#res> {
+                        match result {
+                            Ok(value) => Ok(Ok(value)),
+                            Err(error) => error.downcast::<#refusal>().map(Err),
+                        }
+                    }
+                    fn open(res: #res) -> ::nekobus::__private::Result<#ok> {
+                        res.map_err(::nekobus::__private::Error::new)
+                    }
+                },
+                None => quote! {
+                    type Ok = #res;
+                    fn settle(result: ::nekobus::__private::Result<#res>) -> ::nekobus::__private::Result<#res> {
+                        result
+                    }
+                    fn open(res: #res) -> ::nekobus::__private::Result<#res> {
+                        Ok(res)
+                    }
+                },
+            };
             quote! {
                 #[automatically_derived]
                 impl ::nekobus::Rpc for #me {
                     const SERVICE: &'static dyn ::nekobus::ServiceName = &#service;
                     const OP: &'static str = #name;
                     type Res = #res;
+                    #body
                 }
             }
         }
@@ -115,6 +140,18 @@ pub fn expand(kind: Kind, item: DeriveInput) -> Result<Tokens> {
             }
         }
     })
+}
+
+/// `Result<Account, Refusal>` なら、その2つの型。
+fn refusable(res: &Type) -> Option<(&Type, &Type)> {
+    let Type::Path(path) = res else { return None };
+    let last = path.path.segments.last().filter(|s| s.ident == "Result")?;
+    let syn::PathArguments::AngleBracketed(args) = &last.arguments else { return None };
+    let mut types = args.args.iter().filter_map(|a| match a {
+        syn::GenericArgument::Type(t) => Some(t),
+        _ => None,
+    });
+    Some((types.next()?, types.next()?))
 }
 
 /// `GetBalance` → `get_balance`、`HTTPStatus` → `http_status`

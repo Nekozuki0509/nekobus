@@ -90,16 +90,29 @@ let y = ctx.request(&Double(21)).await?; // u32
 
 ### エラーを返す
 
-呼び出し元が原因のことは返事の型に入れ、サービス側の問題は `Err`(`?`)で返す。
+呼び出し元が原因で断ることは、返事の型に `Result` で書く。受ける側は、断るときも内部の問題も `Err`(`?`)で返せばよく、断る理由だけが型付きで届く。
 
 ```rust,ignore
 #[derive(Serialize, Deserialize, Rpc)]
 #[rpc(Name::Bank -> Result<Balance, Refusal>)]
 struct Withdraw { user: u64, amount: u64 }
 
-#[derive(Debug, Serialize, Deserialize)]
-enum Refusal { NotFound, NotEnoughBalance { balance: u64 } }
+#[derive(Debug, Serialize, Deserialize, thiserror::Error)] // Error が必要
+enum Refusal {
+    #[error("口座がありません")]
+    NotFound,
+    #[error("残高は {balance} です")]
+    NotEnoughBalance { balance: u64 },
+}
 
+// 受ける側: Balance をそのまま返す
+service.serve(|_ctx, req: Withdraw| async move {
+    let account = find(req.user).await?;                    // 内部の問題
+    let account = account.ok_or(Refusal::NotFound)?;        // 断る
+    Ok(account.into())
+});
+
+// 呼ぶ側
 match ctx.request(&withdraw).await {
     Ok(Ok(balance)) => {}                // 成功
     Ok(Err(refusal)) => {}               // 断られた。型で分けられる
@@ -250,7 +263,52 @@ DB.transaction(async |tx| {
 }).await?;
 ```
 
-`Err` を返すと全部取り消す。ぶつかると最初からやり直すので、中で送信などをしない。
+`Err` を返すと、理由によらず全部取り消す。断るときも `Err(Refusal::NotFound.into())` か `?` で抜ける(`Ok(Err(..))` は書き込みが残るので、実行時にエラーになる)。
+ぶつかると最初からやり直すので、中で送信などをしない。中では `ACCOUNTS` ではなく、`on(&tx)` したものを使う。
+
+### 依頼する側が持つトランザクション
+
+DB を持つ側は、使わせる操作を `serve_tx` で登録する。処理はトランザクションの中で動き、`Err` で全部取り消される。
+
+```rust,ignore
+use nekobus_db::{ServeTx as _, Tx};
+
+service.serve_tx(&DB, withdraw);
+
+async fn withdraw(tx: Tx, req: Withdraw) -> anyhow::Result<bank::Account> {
+    let accounts = ACCOUNTS.on(&tx);
+    let mut account = accounts.get(req.id.as_str()).await?.ok_or_else(|| Refusal::NotFound(req.id.clone()))?;
+    if account.balance < req.amount {
+        return Err(Refusal::NotEnoughBalance { balance: account.balance }.into());
+    }
+    account.balance -= req.amount;
+    Ok(accounts.put(account).await?.into())
+}
+```
+
+頼む側は、1つなら `ctx.request`、まとめるなら `ctx.transaction` を使う。DB には触れない。
+
+```rust,ignore
+ctx.transaction(Name::Bank, async |bank| {
+    let account = bank.request(&GetAccount { id: a }).await?; // 読んだ結果で、次を決められる
+    bank.request(&Withdraw { id: a, amount: account.balance / 2 }).await?;
+    bank.request(&Deposit { id: b, amount: account.balance / 2 }).await?;
+    Ok(())
+}).await?;
+
+// 複数のサービス
+ctx.transaction([Name::Bank, Name::Shop], async |tx| {
+    tx.request(&Withdraw { id, amount: 100 }).await?;
+    tx.request(&GiveItem { id, item }).await?;
+    Ok(())
+}).await?;
+```
+
+- 1つでも失敗するか断られると、全部取り消される。断られた理由は `error.downcast_ref::<Refusal>()` で取り出せる。
+- 依頼が5秒途切れるか、頼む側が落ちると、取り消される。
+- ぶつかると最初からやり直すので、中で送信などをしない。
+- 複数のサービスを使う間は、そのサービスへの他の書き込みが待つ(読み取りは待たない)。`DB.query(..)` で書き込むと待たないので、使わない。
+- 複数のサービスで、確定の途中に誰かが落ちても、起動した後に自動で続きを反映する。その間に状況が変わって断られた場合だけは、管理者に知らせるので手で直す。そのための記録を、各データベースの `nekobus_tx` テーブルに30日残す。
 
 ### 主キー、関係、変更の監視
 

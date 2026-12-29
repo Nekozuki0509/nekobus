@@ -15,7 +15,15 @@ pub trait ServiceName: Sync {
 pub trait Rpc: Serialize + DeserializeOwned + Send + Sync + 'static {
     const SERVICE: &'static dyn ServiceName;
     const OP: &'static str;
+    /// 届く返事。断ることがあるなら `Result<Account, Refusal>` の形にする。
     type Res: Serialize + DeserializeOwned + Send + 'static;
+    /// うまくいったときの返事。`Res` が `Result<T, E>` なら `T`、それ以外は `Res` と同じ。
+    type Ok: Send + 'static;
+
+    /// ハンドラの結果を、届ける返事にする。`Err` の中身が断る理由なら、返事に含める。
+    fn settle(result: anyhow::Result<Self::Ok>) -> anyhow::Result<Self::Res>;
+    /// 届いた返事を、1つの `Result` にする。
+    fn open(res: Self::Res) -> anyhow::Result<Self::Ok>;
 }
 
 /// 永続ジョブ。[`Ctx::submit`] で送り、[`Service::serve_job`] で受ける。
@@ -54,7 +62,8 @@ impl Ctx {
 }
 
 impl Service {
-    /// [`Rpc`] を受ける。
+    /// [`Rpc`] を受ける。返事が `Result<Account, Refusal>` なら、`Account` を返すか、`Err(refusal.into())`(`?`)で断る。
+    /// それ以外の `Err` は、内部エラーとして届く。
     ///
     /// # Panics
     /// 別のサービス宛ての型を渡した場合。
@@ -62,10 +71,13 @@ impl Service {
     where
         R: Rpc,
         F: Fn(Ctx, R) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = anyhow::Result<R::Res>> + Send + 'static,
+        Fut: Future<Output = anyhow::Result<R::Ok>> + Send + 'static,
     {
         self.assert_mine(R::SERVICE, R::OP);
-        self.handle(R::OP, f)
+        self.handle(R::OP, move |ctx, req| {
+            let result = f(ctx, req);
+            async move { R::settle(result.await) }
+        })
     }
 
     /// [`Job`] を受ける。`Err` で再配送。
@@ -96,7 +108,8 @@ impl Service {
         }
     }
 
-    fn assert_mine(&self, service: &dyn ServiceName, op: &str) {
+    #[doc(hidden)]
+    pub fn assert_mine(&self, service: &dyn ServiceName, op: &str) {
         let service = service.name();
         assert!(
             service == self.name(),

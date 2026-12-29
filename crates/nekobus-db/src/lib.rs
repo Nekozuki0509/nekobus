@@ -34,6 +34,7 @@ mod database;
 mod expr;
 mod link;
 mod query;
+mod remote;
 pub mod schema;
 mod table;
 
@@ -44,6 +45,7 @@ pub use expr::{Column, Expr, IntoExpr, count, raw};
 pub use link::{Fetch, Link, LinkType};
 pub use nekobus_db_macros::{record, value};
 pub use query::{Columns, Grouped, Query, Selected, Update};
+pub use remote::ServeTx;
 pub use surrealdb;
 pub use surrealdb::types::{Bytes, Datetime, Decimal, Uuid};
 pub use table::{Change, Record, Table, TableIn};

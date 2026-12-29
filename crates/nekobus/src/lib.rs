@@ -21,6 +21,8 @@ mod nats;
 mod node;
 mod report;
 mod service;
+#[doc(hidden)]
+pub mod tx;
 mod typed;
 
 pub use ctx::Ctx;
@@ -105,6 +107,7 @@ pub use nekobus_macros::Shared;
 pub use nekobus_macros::__share;
 pub use report::{Report, SERVICE_REPORT, Severity};
 pub use service::{Module, Service};
+pub use tx::{Participants, Transaction};
 pub use typed::{Event, Job, Rpc, ServiceName};
 
 /// 既定の接続先。
@@ -123,4 +126,10 @@ pub struct ServiceStarted {
     pub service: String,
     /// 同じサービスを複数起動したときの区別用(プロセス ID)
     pub instance: u32,
+}
+
+/// マクロが使うもの。
+#[doc(hidden)]
+pub mod __private {
+    pub use anyhow::{Error, Result};
 }

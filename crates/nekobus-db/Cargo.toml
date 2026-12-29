@@ -8,11 +8,15 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 futures.workspace = true
+nekobus = { path = "../nekobus", default-features = false }
 nekobus-db-macros = { path = "../nekobus-db-macros" }
 serde.workspace = true
+serde_json.workspace = true
 surrealdb = "4.1"
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+nekobus = { path = "../nekobus" }
+thiserror = "2"
 tokio.workspace = true

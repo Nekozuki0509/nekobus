@@ -48,6 +48,36 @@ struct NoReply;
 #[event(Name::B, durable)]
 struct KeptToo;
 
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Refusal(String);
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "だめ: {}", self.0)
+    }
+}
+impl std::error::Error for Refusal {}
+
+#[derive(Serialize, Deserialize, Rpc)]
+#[rpc(Name::B -> Result<u32, Refusal>)]
+struct Half(u32);
+
+/// 断る理由は型で、それ以外は内部エラーとして届く。
+#[tokio::test]
+async fn refusals() {
+    let mut b = Service::local("typed_b");
+    b.serve(|_, Half(x)| async move {
+        anyhow::ensure!(x != 0, "壊れた");
+        if x % 2 == 1 {
+            Err(anyhow::Error::from(Refusal(x.to_string())).context("説明を足しても取り出せる"))?;
+        }
+        Ok(x / 2)
+    });
+    let ctx = b.ctx();
+    assert_eq!(ctx.request(&Half(4)).await, Ok(Ok(2)));
+    assert_eq!(ctx.request(&Half(3)).await, Ok(Err(Refusal("3".into()))));
+    assert_eq!(ctx.request(&Half(0)).await, Err(nekobus::CallError::Internal("typed_b.half: 壊れた".into())));
+}
+
 #[test]
 fn names() {
     fn unit<R: Rpc<Res = ()>>() {}

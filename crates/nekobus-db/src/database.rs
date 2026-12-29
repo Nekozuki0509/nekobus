@@ -14,7 +14,9 @@ use surrealdb::{
     types::{QueryError, Value},
 };
 
-use crate::{Config, Db, Record, expr::Sql, schema::TableSchema};
+use tokio::sync::{RwLock, RwLockReadGuard};
+
+use crate::{Config, Db, Record, expr::Sql, remote::Remote, schema::TableSchema};
 
 const MAX: usize = 64;
 /// 他の書き込みとぶつかったときに、やり直す回数。
@@ -28,6 +30,9 @@ pub struct Database {
     db: OnceLock<Db>,
     tables: [Option<Registered>; MAX],
     extra: [Option<&'static str>; MAX],
+    /// 書き込みは共有で持ち、複数のサービスにまたがるトランザクションは独占する
+    pub(crate) gate: RwLock<()>,
+    pub(crate) remote: Remote,
 }
 
 impl Default for Database {
@@ -38,7 +43,7 @@ impl Default for Database {
 
 impl Database {
     pub const fn new() -> Self {
-        Self { db: OnceLock::new(), tables: [None; MAX], extra: [None; MAX] }
+        Self { db: OnceLock::new(), tables: [None; MAX], extra: [None; MAX], gate: RwLock::const_new(()), remote: Remote::new() }
     }
 
     /// 使うテーブルを登録する。接続したときに定義を適用する。
@@ -87,7 +92,16 @@ impl Database {
         Ok(self.client()?.query(sql))
     }
 
+    /// 書き込む間持っておく。複数のサービスにまたがるトランザクションが終わるまで待つ。
+    async fn writing(&self) -> Result<RwLockReadGuard<'_, ()>> {
+        tokio::time::timeout(Duration::from_secs(10), self.gate.read()).await.context(
+            "他のトランザクションが終わらないので、書き込めません(トランザクションの中では TABLE.on(&tx) を使ってください)",
+        )
+    }
+
     /// 全部が反映されるか、全部取り消されるかのどちらかにする。`Err` を返すと取り消す。
+    ///
+    /// 断るときも `Err(Refusal::NotFound.into())` のように `Err` で抜ける。`Ok(Err(..))` は、取り消し忘れになるので使えない。
     ///
     /// 他の書き込みとぶつかると最初からやり直すので、中では DB の操作だけを行う。
     ///
@@ -104,15 +118,19 @@ impl Database {
         T: Send,
         Fut: Future<Output = Result<T>> + Send,
     {
+        anyhow::ensure!(
+            !std::any::type_name::<T>().starts_with("core::result::Result<"),
+            "transaction の中から Ok(Err(..)) を返すと、書き込みが残ります。断るときも Err(理由.into()) か ? で抜けてください"
+        );
+        let _gate = self.writing().await?;
         let mut attempt = 0;
         loop {
-            let tx = Tx(Arc::new(self.client()?.clone().begin().await?));
+            let tx = Tx::begin(self).await?;
             let result = f(tx.clone()).await;
-            let tx = Arc::into_inner(tx.0).context("tx は、トランザクションの処理が終わるまでに手放してください")?;
             let result = match result {
-                Ok(value) => tx.commit().await.map(|_| value).map_err(Into::into),
+                Ok(value) => tx.commit().await.map(|()| value),
                 Err(e) => {
-                    let _ = tx.cancel().await;
+                    tx.cancel().await;
                     Err(e)
                 }
             };
@@ -129,13 +147,29 @@ impl Database {
 pub struct Tx(Arc<Transaction<Any>>);
 
 impl Tx {
+    pub(crate) async fn begin(db: &Database) -> Result<Self> {
+        Ok(Self(Arc::new(db.client()?.clone().begin().await?)))
+    }
+
+    pub(crate) async fn commit(self) -> Result<()> {
+        let tx = Arc::into_inner(self.0).context("tx は、トランザクションの処理が終わるまでに手放してください")?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn cancel(self) {
+        if let Some(tx) = Arc::into_inner(self.0) {
+            let _ = tx.cancel().await;
+        }
+    }
+
     /// SurrealQL をそのまま実行する。
     pub fn query<'a>(&'a self, sql: &'a str) -> RawQuery<'a, Any> {
         self.0.query(sql)
     }
 }
 
-fn is_conflict(error: &anyhow::Error) -> bool {
+pub(crate) fn is_conflict(error: &anyhow::Error) -> bool {
     error.chain().any(|e| {
         let kind = e.downcast_ref::<surrealdb::Error>().and_then(|e| e.query_details());
         matches!(kind, Some(QueryError::TransactionConflict)) || e.to_string().contains("can be retried")
@@ -166,6 +200,10 @@ impl Exec<'_> {
     /// 1文を実行し、結果の行を返す。
     pub async fn run(self, table: &'static str, sql: Sql) -> Result<Vec<Value>> {
         let (sql, vars) = sql.render();
+        let _gate = match self {
+            Exec::Db(database) if !sql.starts_with("SELECT") => Some(database.writing().await?),
+            _ => None,
+        };
         let mut attempt = 0;
         let result = loop {
             let query = match self {
