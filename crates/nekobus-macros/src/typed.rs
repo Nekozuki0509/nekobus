@@ -83,27 +83,34 @@ pub fn expand(kind: Kind, item: DeriveInput) -> Result<Tokens> {
     Ok(match kind {
         Kind::Rpc => {
             let res = res.unwrap_or_else(|| syn::parse_quote!(()));
+            let (p, r) = (quote!(::nekobus::__private), quote!(::core::result::Result));
             let body = match refusable(&res) {
-                // 断る理由は、`?` で返せて、後から型で取り出せる
                 Some((ok, refusal)) => quote! {
-                    type Ok = #ok;
-                    fn settle(result: ::nekobus::__private::Result<#ok>) -> ::nekobus::__private::Result<#res> {
-                        match result {
-                            Ok(value) => Ok(Ok(value)),
-                            Err(error) => error.downcast::<#refusal>().map(Err),
+                    type Reply = ::nekobus::Answer<#ok, #refusal>;
+                    fn settle(reply: Self::Reply) -> #p::Result<#res> {
+                        match reply {
+                            #r::Ok(value) => #r::Ok(#r::Ok(value)),
+                            #r::Err(::nekobus::Fail::Refused(reason)) => #r::Ok(#r::Err(reason)),
+                            #r::Err(::nekobus::Fail::Internal(error)) => #r::Err(error),
                         }
                     }
-                    fn open(res: #res) -> ::nekobus::__private::Result<#ok> {
-                        res.map_err(::nekobus::__private::Error::new)
+                    fn open(res: #p::Result<#res>) -> Self::Reply {
+                        res?.map_err(::nekobus::Fail::Refused)
+                    }
+                    fn check(reply: &Self::Reply) -> #r<(), ::core::option::Option<&#p::Error>> {
+                        reply.as_ref().map(|_| ()).map_err(::nekobus::TxError::internal)
                     }
                 },
                 None => quote! {
-                    type Ok = #res;
-                    fn settle(result: ::nekobus::__private::Result<#res>) -> ::nekobus::__private::Result<#res> {
-                        result
+                    type Reply = #p::Result<#res>;
+                    fn settle(reply: Self::Reply) -> #p::Result<#res> {
+                        reply
                     }
-                    fn open(res: #res) -> ::nekobus::__private::Result<#res> {
-                        Ok(res)
+                    fn open(res: #p::Result<#res>) -> Self::Reply {
+                        res
+                    }
+                    fn check(reply: &Self::Reply) -> #r<(), ::core::option::Option<&#p::Error>> {
+                        reply.as_ref().map(|_| ()).map_err(::core::option::Option::Some)
                     }
                 },
             };

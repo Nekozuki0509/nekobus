@@ -83,7 +83,7 @@ pub trait ServeTx {
     /// ```ignore
     /// service.serve_tx(&DB, withdraw);
     ///
-    /// async fn withdraw(tx: Tx, req: Withdraw) -> anyhow::Result<bank::Account> {
+    /// async fn withdraw(tx: Tx, req: Withdraw) -> Answer<bank::Account, Refusal> {
     ///     let accounts = ACCOUNTS.on(&tx);
     ///     let mut account =
     ///         accounts.get(req.id.as_str()).await?.ok_or_else(|| Refusal::NotFound { id: req.id.clone() })?;
@@ -98,7 +98,7 @@ pub trait ServeTx {
     where
         R: Rpc,
         F: Fn(Tx, R) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<R::Ok>> + Send + 'static;
+        Fut: Future<Output = R::Reply> + Send + 'static;
 }
 
 impl ServeTx for Service {
@@ -106,7 +106,7 @@ impl ServeTx for Service {
     where
         R: Rpc,
         F: Fn(Tx, R) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<R::Ok>> + Send + 'static,
+        Fut: Future<Output = R::Reply> + Send + 'static,
     {
         self.assert_mine(R::SERVICE, R::OP);
         let f = Arc::new(f);
@@ -115,19 +115,25 @@ impl ServeTx for Service {
             let f = in_session.clone();
             async move {
                 let result = f(tx, nekobus::tx::decode(&payload)?).await;
-                let refused = result.is_err();
+                let refused = R::check(&result).is_err();
                 Ok((nekobus::tx::encode(&R::settle(result)?)?, refused))
             }
             .boxed()
         });
         db.remote.ops.lock().unwrap().push((R::OP.to_string(), handler));
-        self.serve(move |_, req: R| {
+        self.handle(R::OP, move |_, req: R| {
             let f = f.clone();
             async move {
                 // やり直すたびに、新しい依頼として渡す
                 let payload = nekobus::tx::encode(&req)?;
                 let (f, payload) = (&f, &payload);
-                db.transaction(|tx| async move { f(tx, nekobus::tx::decode(payload)?).await }).await
+                let run = |tx| async move {
+                    match nekobus::tx::decode(payload) {
+                        Ok(req) => f(tx, req).await,
+                        Err(e) => R::open(Err(e)),
+                    }
+                };
+                R::settle(db.attempt(run, R::check, |e| R::open(Err(e))).await)
             }
         });
         if !db.remote.installed.swap(true, Ordering::Relaxed) {

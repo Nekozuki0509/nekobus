@@ -18,5 +18,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 nekobus = { path = "../nekobus" }
-thiserror = "2"
 tokio.workspace = true

@@ -17,13 +17,15 @@ pub trait Rpc: Serialize + DeserializeOwned + Send + Sync + 'static {
     const OP: &'static str;
     /// 届く返事。断ることがあるなら `Result<Account, Refusal>` の形にする。
     type Res: Serialize + DeserializeOwned + Send + 'static;
-    /// うまくいったときの返事。`Res` が `Result<T, E>` なら `T`、それ以外は `Res` と同じ。
-    type Ok: Send + 'static;
+    /// 処理の結果。`Res` が `Result<T, E>` なら `Answer<T, E>`、それ以外は `anyhow::Result<Res>`。
+    type Reply: Send + 'static;
 
-    /// ハンドラの結果を、届ける返事にする。`Err` の中身が断る理由なら、返事に含める。
-    fn settle(result: anyhow::Result<Self::Ok>) -> anyhow::Result<Self::Res>;
-    /// 届いた返事を、1つの `Result` にする。
-    fn open(res: Self::Res) -> anyhow::Result<Self::Ok>;
+    /// 処理の結果を、届ける返事にする。内部の問題なら `Err`。
+    fn settle(reply: Self::Reply) -> anyhow::Result<Self::Res>;
+    /// 届いた返事を、処理の結果の形に戻す。
+    fn open(res: anyhow::Result<Self::Res>) -> Self::Reply;
+    /// 失敗なら `Err`。内部の問題なら、その中身も入る。
+    fn check(reply: &Self::Reply) -> Result<(), Option<&anyhow::Error>>;
 }
 
 /// 永続ジョブ。[`Ctx::submit`] で送り、[`Service::serve_job`] で受ける。
@@ -62,8 +64,8 @@ impl Ctx {
 }
 
 impl Service {
-    /// [`Rpc`] を受ける。返事が `Result<Account, Refusal>` なら、`Account` を返すか、`Err(refusal.into())`(`?`)で断る。
-    /// それ以外の `Err` は、内部エラーとして届く。
+    /// [`Rpc`] を受ける。返事が `Result<Account, Refusal>` なら `Answer<Account, Refusal>` を、
+    /// 断ることがなければ `anyhow::Result<Account>` を返す。
     ///
     /// # Panics
     /// 別のサービス宛ての型を渡した場合。
@@ -71,7 +73,7 @@ impl Service {
     where
         R: Rpc,
         F: Fn(Ctx, R) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = anyhow::Result<R::Ok>> + Send + 'static,
+        Fut: Future<Output = R::Reply> + Send + 'static,
     {
         self.assert_mine(R::SERVICE, R::OP);
         self.handle(R::OP, move |ctx, req| {

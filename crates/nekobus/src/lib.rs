@@ -12,6 +12,7 @@
 //!
 //! `tracing` の警告とエラー、パニックは、[`SERVICE_REPORT`] のイベントとしても流れる。
 
+mod answer;
 mod codec;
 mod ctx;
 mod error;
@@ -25,6 +26,7 @@ mod service;
 pub mod tx;
 mod typed;
 
+pub use answer::{Answer, Fail, TxError};
 pub use ctx::Ctx;
 pub use error::CallError;
 pub use local::LocalBus;
@@ -56,6 +58,21 @@ pub use local::LocalBus;
 /// assert_eq!(PaymentDone::TOPIC, "bank.payment_done");
 /// ```
 pub use nekobus_macros::{Event, Job, Rpc};
+/// 断る理由の型に付ける。[`Answer`] を返す処理の中で、`?` と `.into()` で断れるようになる。
+pub use nekobus_macros::Refusal;
+/// [`Ctx::transaction`] で起こり得る失敗を並べた enum に付ける。頼む操作の断る理由と、`Internal(anyhow::Error)` を並べる。
+///
+/// ```
+/// # mod withdraw { #[derive(Debug, nekobus::Refusal)] pub enum Refusal { NotEnough } }
+/// # mod give { #[derive(Debug, nekobus::Refusal)] pub enum Refusal { Full } }
+/// #[derive(Debug, nekobus::TxError)]
+/// enum BuyError {
+///     Withdraw(withdraw::Refusal),
+///     Give(give::Refusal),
+///     Internal(anyhow::Error),
+/// }
+/// ```
+pub use nekobus_macros::TxError;
 /// 自分の型から、他のモジュールに見せる型への `From` を作る。
 ///
 /// 同じ名前の項目を写し、見せる型にない項目は渡さない。型が違っても `Into` があれば変換する(`u32` → `u64` など)。

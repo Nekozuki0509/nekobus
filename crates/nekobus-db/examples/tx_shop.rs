@@ -1,7 +1,7 @@
 //! `tests/remote.rs` が使う小さなモジュール。`bank` か `shop` として起動する。
-//! 使い方の見本: 断るときは `?`、登録は `serve_tx`。
+//! 使い方の見本: 断る理由は型で返し、登録は `serve_tx`。
 
-use nekobus::{Rpc, Service, ServiceName};
+use nekobus::{Answer, Refusal, Rpc, Service, ServiceName};
 use nekobus_db::{Database, ServeTx as _, Table, Tx, record};
 use serde::{Deserialize, Serialize};
 
@@ -18,12 +18,14 @@ impl ServiceName for Name {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Refusal)]
 pub enum Refusal {
-    #[error("{0} がありません")]
     NotFound(String),
-    #[error("{need} 必要ですが、{have} しかありません")]
     NotEnough { have: u64, need: u64 },
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Refusal)]
+pub enum SoldOut {
+    Gone { left: u64 },
 }
 
 #[derive(Debug, Serialize, Deserialize, Rpc)]
@@ -36,7 +38,7 @@ pub struct Withdraw(pub String, pub u64);
 #[rpc(Name::Bank -> u64)]
 pub struct Deposit(pub String, pub u64);
 #[derive(Debug, Serialize, Deserialize, Rpc)]
-#[rpc(Name::Shop -> Result<u64, Refusal>)]
+#[rpc(Name::Shop -> Result<u64, SoldOut>)]
 pub struct Take(pub String, pub u64);
 
 #[record]
@@ -52,7 +54,7 @@ pub static ACCOUNTS: Table<Row> = Table::new(&BANK);
 pub static SHOP: Database = Database::new().table::<Row>();
 pub static STOCK: Table<Row> = Table::new(&SHOP);
 
-async fn subtract(table: &Table<Row>, tx: &Tx, id: &str, amount: u64) -> anyhow::Result<u64> {
+async fn subtract(table: &Table<Row>, tx: &Tx, id: &str, amount: u64) -> Answer<u64, Refusal> {
     let rows = table.on(tx);
     let mut row = rows.get(id).await?.ok_or_else(|| Refusal::NotFound(id.into()))?;
     // 書いた後で断っても、残らないことを確かめるために、先に書く
@@ -78,8 +80,17 @@ pub fn bank(service: &mut Service) {
     });
 }
 
+async fn take(tx: Tx, Take(id, amount): Take) -> Answer<u64, SoldOut> {
+    let mut row = STOCK.on(&tx).get(id.as_str()).await?.unwrap_or_default();
+    if row.count < amount {
+        return Err(SoldOut::Gone { left: row.count }.into());
+    }
+    row.count -= amount;
+    Ok(STOCK.on(&tx).put(row).await?.count)
+}
+
 pub fn shop(service: &mut Service) {
-    service.serve_tx(&SHOP, |tx: Tx, Take(id, amount)| async move { subtract(&STOCK, &tx, &id, amount).await });
+    service.serve_tx(&SHOP, take);
 }
 
 #[allow(dead_code)]

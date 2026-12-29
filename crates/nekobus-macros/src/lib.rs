@@ -4,6 +4,7 @@
 //! (型とマクロは名前空間が別なので、`use` すると両方が付いてくる)。
 //! `Share` はそのマクロを呼び、一覧を付けて `__share` に渡してもらう。
 
+mod fail;
 mod typed;
 
 use std::{
@@ -20,6 +21,20 @@ use syn::{
     parse::{Parse, ParseStream},
     parse_macro_input,
 };
+
+/// 断る理由の型に付ける。
+#[proc_macro_derive(Refusal)]
+pub fn refusal(item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as DeriveInput);
+    fail::refusal(item).unwrap_or_else(|e| e.to_compile_error()).into()
+}
+
+/// トランザクションで起こり得る失敗を並べた enum に付ける。
+#[proc_macro_derive(TxError)]
+pub fn tx_error(item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as DeriveInput);
+    fail::tx_error(item).unwrap_or_else(|e| e.to_compile_error()).into()
+}
 
 /// `nekobus::Rpc` を実装する。
 #[proc_macro_derive(Rpc, attributes(rpc))]

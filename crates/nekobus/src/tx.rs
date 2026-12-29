@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Context as _, anyhow, bail};
 use futures::future::join_all;
 
-use crate::{CallError, Ctx, Rpc, ServiceName, codec};
+use crate::{CallError, Ctx, Rpc, ServiceName, TxError, codec};
 use wire::*;
 
 /// 受ける側とのやり取り。
@@ -152,17 +152,19 @@ enum Dead {
     Failed,
 }
 
-enum Stop {
+enum Stop<E> {
     /// 何も書き込まれていないので、最初からやり直せる
     Retry(&'static str),
-    Failed(anyhow::Error),
+    Failed(E),
 }
 
 impl Transaction {
-    /// 依頼を1つ実行する。断られたとき(相手の返事が `Err`)も `Err` になり、全体が取り消される。
-    ///
-    /// 断られた理由は `error.downcast_ref::<Refusal>()` で取り出せる。
-    pub async fn request<R: Rpc>(&self, req: &R) -> anyhow::Result<R::Ok> {
+    /// 依頼を1つ実行する。断られるか失敗すると `Err` になり、全体が取り消される。
+    pub async fn request<R: Rpc>(&self, req: &R) -> R::Reply {
+        R::open(self.run::<R>(req).await)
+    }
+
+    async fn run<R: Rpc>(&self, req: &R) -> anyhow::Result<R::Res> {
         let inner = &self.0;
         let service = R::SERVICE.name();
         let label = format!("{service}.{}", R::OP);
@@ -178,14 +180,14 @@ impl Transaction {
         let ran = inner.ctx.call::<Ran>(service, RUN, &run).await;
         let (dead, result) = match ran {
             Ok(Ran::Done(bytes)) => {
-                let result = codec::from_slice(&bytes).map_err(Into::into).and_then(R::open);
+                let result = codec::from_slice(&bytes).map_err(Into::into);
                 let mut state = inner.state.lock().unwrap();
                 state.steps.entry(service.to_string()).or_default().push(step);
                 state.open.insert(service.to_string(), Instant::now());
                 (result.is_err().then_some(Dead::Failed), result)
             }
             Ok(Ran::Refused(bytes)) => {
-                let result = codec::from_slice(&bytes).map_err(Into::into).and_then(R::open);
+                let result = codec::from_slice(&bytes).map_err(Into::into);
                 (Some(Dead::Failed), result)
             }
             Ok(Ran::Failed(e)) => {
@@ -264,6 +266,9 @@ fn new_id() -> String {
 impl Ctx {
     /// 複数の依頼を、全部反映されるか、全部取り消されるかのどちらかにする。`Err` を返すと取り消す。
     ///
+    /// 失敗の型は、起こり得る理由を並べた enum([`macro@crate::TxError`])にすると、`match` で漏れなく分けられる。
+    /// 断る理由が1種類なら `Answer<T, Refusal>`、分けないなら `anyhow::Result<T>` で受ける。
+    ///
     /// 他の書き込みとぶつかると最初からやり直すので、中で送信などをしない。
     /// 複数のサービスを指定すると、終わるまでそのサービスへの他の書き込みが待つので、短く済ませる。
     /// 依頼が5秒途切れると、相手が取り消す。
@@ -272,36 +277,39 @@ impl Ctx {
     /// ctx.transaction(Service::Bank, async |bank| {
     ///     let account = bank.request(&GetAccount { id: a }).await?;
     ///     bank.request(&Withdraw { id: a, amount: account.balance / 2 }).await?;
-    ///     Ok(())
+    ///     anyhow::Ok(())
     /// }).await?;
     ///
-    /// ctx.transaction([Service::Bank, Service::Shop], async |tx| {
+    /// let result: Result<(), BuyError> = ctx.transaction([Service::Bank, Service::Shop], async |tx| {
     ///     tx.request(&Withdraw { id, amount: 100 }).await?;
     ///     tx.request(&GiveItem { id, item }).await?;
     ///     Ok(())
-    /// }).await?;
+    /// }).await;
     /// ```
-    pub async fn transaction<T, Fut>(
+    pub async fn transaction<T, E, Fut>(
         &self,
         services: impl Participants + Send,
         f: impl Fn(Transaction) -> Fut + Send + Sync,
-    ) -> anyhow::Result<T>
+    ) -> Result<T, E>
     where
         T: Send,
-        Fut: Future<Output = anyhow::Result<T>> + Send,
+        E: TxError,
+        Fut: Future<Output = Result<T, E>> + Send,
     {
         let mut names = services.names();
         names.sort();
         names.dedup();
         if names.is_empty() {
-            bail!("使うサービスを指定してください");
+            return Err(anyhow!("使うサービスを指定してください").into());
         }
         let mut attempt = 0;
         loop {
             match self.try_transaction(&names, &f).await {
                 Ok(value) => return Ok(value),
                 Err(Stop::Failed(e)) => return Err(e),
-                Err(Stop::Retry(why)) if attempt >= RETRIES => bail!("トランザクションを続けられません: {why}"),
+                Err(Stop::Retry(why)) if attempt >= RETRIES => {
+                    return Err(anyhow!("トランザクションを続けられません: {why}").into());
+                }
                 Err(Stop::Retry(_)) => {
                     attempt += 1;
                     // 同時に失敗した相手とずれるように、範囲を広げながらランダムに待つ
@@ -313,14 +321,15 @@ impl Ctx {
         }
     }
 
-    async fn try_transaction<T, Fut>(
+    async fn try_transaction<T, E, Fut>(
         &self,
         names: &[String],
         f: &(impl Fn(Transaction) -> Fut + Send + Sync),
-    ) -> Result<T, Stop>
+    ) -> Result<T, Stop<E>>
     where
         T: Send,
-        Fut: Future<Output = anyhow::Result<T>> + Send,
+        E: TxError,
+        Fut: Future<Output = Result<T, E>> + Send,
     {
         let tx = Transaction(Arc::new(Inner {
             ctx: self.clone(),
@@ -341,9 +350,8 @@ impl Ctx {
                 }
                 Err(e) => {
                     tx.0.cancel().await;
-                    return Err(Stop::Failed(
-                        anyhow::Error::new(e).context(format!("{service} でトランザクションを始められません")),
-                    ));
+                    let e = anyhow::Error::new(e).context(format!("{service} でトランザクションを始められません"));
+                    return Err(Stop::Failed(e.into()));
                 }
             }
         }
@@ -361,16 +369,20 @@ impl Ctx {
             }
             (Ok(_), Some(Dead::Failed)) => {
                 tx.0.cancel().await;
-                return Err(Stop::Failed(anyhow!("失敗した依頼があるので、全部取り消しました")));
+                return Err(Stop::Failed(anyhow!("失敗した依頼があるので、全部取り消しました").into()));
             }
             (Ok(value), None) => value,
         };
-        tx.commit().await.map(|()| value)
+        match tx.commit().await {
+            Ok(()) => Ok(value),
+            Err(Stop::Retry(why)) => Err(Stop::Retry(why)),
+            Err(Stop::Failed(e)) => Err(Stop::Failed(e.into())),
+        }
     }
 }
 
 impl Transaction {
-    async fn commit(&self) -> Result<(), Stop> {
+    async fn commit(&self) -> Result<(), Stop<anyhow::Error>> {
         let inner = &self.0;
         let _turn = inner.turn.lock().await;
         let steps = std::mem::take(&mut inner.state.lock().unwrap().steps);

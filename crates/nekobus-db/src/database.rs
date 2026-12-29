@@ -7,7 +7,8 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, anyhow};
+use nekobus::TxError;
 use surrealdb::{
     engine::any::Any,
     method::{Query as RawQuery, Transaction},
@@ -101,7 +102,7 @@ impl Database {
 
     /// 全部が反映されるか、全部取り消されるかのどちらかにする。`Err` を返すと取り消す。
     ///
-    /// 断るときも `Err(Refusal::NotFound.into())` のように `Err` で抜ける。`Ok(Err(..))` は、取り消し忘れになるので使えない。
+    /// 断ることがあるなら、結果を `Answer<T, Refusal>` で受け、`Err(Refusal::NotFound.into())` のように `Err` で抜ける。`Ok(Err(..))` は、取り消し忘れになるので使えない。
     ///
     /// 他の書き込みとぶつかると最初からやり直すので、中では DB の操作だけを行う。
     ///
@@ -110,33 +111,57 @@ impl Database {
     ///     let accounts = ACCOUNTS.on(&tx);
     ///     accounts.upsert(&from, |a| a.balance -= 10).await?;
     ///     accounts.upsert(&to, |a| a.balance += 10).await?;
-    ///     Ok(())
+    ///     anyhow::Ok(())
     /// }).await?;
     /// ```
-    pub async fn transaction<T, Fut>(&self, f: impl Fn(Tx) -> Fut + Send + Sync) -> Result<T>
+    pub async fn transaction<T, E, Fut>(&self, f: impl Fn(Tx) -> Fut + Send + Sync) -> Result<T, E>
     where
         T: Send,
-        Fut: Future<Output = Result<T>> + Send,
+        E: TxError,
+        Fut: Future<Output = Result<T, E>> + Send,
     {
-        anyhow::ensure!(
-            !std::any::type_name::<T>().starts_with("core::result::Result<"),
-            "transaction の中から Ok(Err(..)) を返すと、書き込みが残ります。断るときも Err(理由.into()) か ? で抜けてください"
-        );
-        let _gate = self.writing().await?;
+        if std::any::type_name::<T>().starts_with("core::result::Result<") {
+            return Err(anyhow!(
+                "transaction の中から Ok(Err(..)) を返すと、書き込みが残ります。断るときも Err(理由.into()) か ? で抜けてください"
+            )
+            .into());
+        }
+        self.attempt(f, |r| r.as_ref().map(|_| ()).map_err(E::internal), |e| Err(e.into())).await
+    }
+
+    /// `check` が失敗とみなしたら取り消し、ぶつかったならやり直す。
+    pub(crate) async fn attempt<X: Send, Fut: Future<Output = X> + Send>(
+        &self,
+        f: impl Fn(Tx) -> Fut + Send + Sync,
+        check: fn(&X) -> std::result::Result<(), Option<&anyhow::Error>>,
+        failed: fn(anyhow::Error) -> X,
+    ) -> X {
+        let _gate = match self.writing().await {
+            Ok(gate) => gate,
+            Err(e) => return failed(e),
+        };
         let mut attempt = 0;
         loop {
-            let tx = Tx::begin(self).await?;
+            let tx = match Tx::begin(self).await {
+                Ok(tx) => tx,
+                Err(e) => return failed(e),
+            };
             let result = f(tx.clone()).await;
-            let result = match result {
-                Ok(value) => tx.commit().await.map(|()| value),
-                Err(e) => {
+            let (result, conflict) = match check(&result).map_err(|e| e.is_some_and(is_conflict)) {
+                Ok(()) => match tx.commit().await {
+                    Ok(()) => return result,
+                    Err(e) => {
+                        let conflict = is_conflict(&e);
+                        (failed(e), conflict)
+                    }
+                },
+                Err(conflict) => {
                     tx.cancel().await;
-                    Err(e)
+                    (result, conflict)
                 }
             };
-            match result {
-                Err(e) if wait_for_retry(&mut attempt, is_conflict(&e)).await => {}
-                other => return other,
+            if !wait_for_retry(&mut attempt, conflict).await {
+                return result;
             }
         }
     }

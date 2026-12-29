@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use nekobus::{Ctx, LocalBus, Report, SERVICE_REPORT, Service};
+use nekobus::{Answer, Ctx, Fail, LocalBus, Report, SERVICE_REPORT, Service, TxError};
 use nekobus_db::{Db, surrealdb::opt::auth::Root};
 
 #[path = "../examples/tx_shop.rs"]
@@ -24,6 +24,14 @@ async fn client(ns: &str, db: &str) -> Option<Db> {
         .unwrap();
     client.use_ns(ns).use_db(db).await.unwrap();
     Some(client)
+}
+
+/// 起こり得る失敗
+#[derive(Debug, TxError)]
+enum BuyError {
+    Withdraw(Refusal),
+    Take(SoldOut),
+    Internal(anyhow::Error),
 }
 
 fn row(id: &str, count: u64) -> Row {
@@ -60,31 +68,30 @@ async fn requester_holds_the_transaction() {
     assert_eq!(money("a").await, 90);
 
     // 読んだ結果で次を決める
-    let moved = ctx.transaction(Name::Bank, async |bank| {
+    let moved: anyhow::Result<u64> = ctx.transaction(Name::Bank, async |bank| {
         let half = bank.request(&Balance("a".into())).await? / 2;
         bank.request(&Withdraw("a".into(), half)).await?;
         bank.request(&Deposit("b".into(), half)).await?;
         assert_eq!(money("b").await, 0); // 確定するまで、外からは見えない
         Ok(half)
-    });
-    assert_eq!(moved.await.unwrap(), 45);
+    }).await;
+    assert_eq!(moved.unwrap(), 45);
     assert_eq!((money("a").await, money("b").await), (45, 45));
 
     // 途中で断られたら、先の分も取り消す。理由は型で取り出せる
-    let e = ctx
+    let refused: Answer<(), Refusal> = ctx
         .transaction(Name::Bank, async |bank| {
             bank.request(&Deposit("b".into(), 5)).await?;
             bank.request(&Withdraw("a".into(), 999)).await?;
             Ok(())
         })
-        .await
-        .unwrap_err();
-    assert_eq!(e.downcast_ref::<Refusal>(), Some(&Refusal::NotEnough { have: 45, need: 999 }));
+        .await;
+    assert!(matches!(refused, Err(Fail::Refused(Refusal::NotEnough { have: 45, need: 999 }))), "{refused:?}");
     // 失敗を無視して Ok を返しても、確定しない
     let ignored = ctx.transaction(Name::Bank, async |bank| {
         bank.request(&Deposit("b".into(), 5)).await?;
         let _ = bank.request(&Withdraw("x".into(), 1)).await;
-        Ok(())
+        anyhow::Ok(())
     });
     assert!(ignored.await.unwrap_err().to_string().contains("取り消しました"));
     // 依頼する側の都合でやめる
@@ -92,11 +99,12 @@ async fn requester_holds_the_transaction() {
         bank.request(&Deposit("b".into(), 5)).await?;
         anyhow::bail!("やめる");
         #[allow(unreachable_code)]
-        Ok(())
+        anyhow::Ok(())
     });
     assert_eq!(quit.await.unwrap_err().to_string(), "やめる");
     let wrong = ctx.transaction(Name::Bank, async |tx| tx.request(&Take("sword".into(), 1)).await);
-    assert!(wrong.await.unwrap_err().to_string().contains("1つ目の引数"));
+    let wrong: Answer<u64, SoldOut> = wrong.await;
+    assert!(wrong.unwrap_err().to_string().contains("1つ目の引数"));
     assert_eq!((money("a").await, money("b").await), (45, 45));
 
     // 同時に行っても失われない
@@ -104,7 +112,7 @@ async fn requester_holds_the_transaction() {
         ctx.transaction(Name::Bank, async |bank| {
             let now = bank.request(&Balance("b".into())).await?;
             bank.request(&Deposit("b".into(), 1)).await?;
-            Ok(now)
+            anyhow::Ok(now)
         })
         .await
     };
@@ -114,7 +122,7 @@ async fn requester_holds_the_transaction() {
     assert_eq!(money("b").await, 57);
 
     // 2つのサービス。逆の順で書いても止まらない
-    let buy = |ctx: Ctx, bank_first: bool| async move {
+    async fn buy(ctx: Ctx, bank_first: bool) -> Result<(), BuyError> {
         let services = if bank_first { [Name::Bank, Name::Shop] } else { [Name::Shop, Name::Bank] };
         ctx.transaction(services, async |tx| {
             if bank_first {
@@ -127,13 +135,16 @@ async fn requester_holds_the_transaction() {
             Ok(())
         })
         .await
-    };
+    }
     let tasks: Vec<_> = (0..6).map(|i| tokio::spawn(buy(ctx.clone(), i % 2 == 0))).collect();
     let mut bought = 0;
     for t in tasks {
         match t.await.unwrap() {
             Ok(()) => bought += 1,
-            Err(e) => assert!(e.downcast_ref::<Refusal>().is_some(), "{e:#}"),
+            Err(BuyError::Take(SoldOut::Gone { left: 0 })) => {}
+            Err(BuyError::Withdraw(reason)) => panic!("{reason:?}"),
+            Err(BuyError::Take(reason)) => panic!("{reason:?}"),
+            Err(BuyError::Internal(e)) => panic!("{e:#}"),
         }
     }
     assert_eq!((bought, money("a").await, stock("sword").await), (3, 15, 0));
@@ -145,7 +156,7 @@ async fn requester_holds_the_transaction() {
             ctx.transaction([Name::Bank, Name::Shop], async |tx| {
                 tx.request(&Deposit("b".into(), 1)).await?;
                 tokio::time::sleep(Duration::from_millis(800)).await;
-                Ok(())
+                anyhow::Ok(())
             })
             .await
         }
@@ -166,7 +177,7 @@ async fn requester_holds_the_transaction() {
             ctx.transaction([Name::Bank, Name::Shop], async |tx| {
                 tx.request(&Deposit("b".into(), 100)).await?;
                 std::future::pending::<()>().await;
-                Ok(())
+                anyhow::Ok(())
             })
             .await
         }
@@ -183,13 +194,13 @@ async fn requester_holds_the_transaction() {
         bank.request(&Deposit("b".into(), 100)).await?;
         tokio::time::sleep(Duration::from_secs(6)).await;
         bank.request(&Deposit("b".into(), 100)).await?;
-        Ok(())
+        anyhow::Ok(())
     });
     assert!(slow.await.unwrap_err().to_string().contains("期限切れ"));
     assert_eq!(money("b").await, 60);
 
     // 取り消し忘れになる書き方は、確定させない
-    let e = BANK.transaction(async |_| Ok(Err::<(), _>("断る"))).await.unwrap_err();
+    let e = BANK.transaction(async |_| anyhow::Ok(Err::<(), _>("断る"))).await.unwrap_err();
     assert!(e.to_string().contains("Ok(Err(..))"), "{e}");
 }
 
@@ -358,7 +369,7 @@ async fn refused_after_a_crash_is_reported() {
     };
     let report = tokio::time::timeout(Duration::from_secs(20), report).await.unwrap();
     assert_eq!(report.service, "bank");
-    assert!(report.text.contains(r#"shop.take ["sword",1]"#) && report.text.contains("NotEnough"), "{}", report.text);
+    assert!(report.text.contains(r#"shop.take ["sword",1]"#) && report.text.contains("Gone"), "{}", report.text);
     w.eventually(90, 0).await;
 }
 
@@ -380,7 +391,7 @@ async fn crash_before_commit_leaves_nothing() {
                 bank.kill().unwrap();
                 bank.wait().unwrap();
             }
-            Ok(())
+            anyhow::Ok(())
         })
         .await;
     assert!(result.is_err());

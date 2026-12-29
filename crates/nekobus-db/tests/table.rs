@@ -110,7 +110,7 @@ async fn transfer(from: String, to: String, amount: u64) -> anyhow::Result<u64> 
         let accounts = ACCOUNTS.on(&tx);
         accounts.update(from.as_str(), |a| a.balance -= amount).await?;
         accounts.upsert(to.as_str(), |a| a.balance += amount).await?;
-        Ok(())
+        anyhow::Ok(())
     })
     .await?;
     let total = ACCOUNTS.filter(Account::USER.one_of([from.as_str(), to.as_str()])).sum(Account::BALANCE).await?;

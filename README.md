@@ -90,27 +90,26 @@ let y = ctx.request(&Double(21)).await?; // u32
 
 ### エラーを返す
 
-呼び出し元が原因で断ることは、返事の型に `Result` で書く。受ける側は、断るときも内部の問題も `Err`(`?`)で返せばよく、断る理由だけが型付きで届く。
+呼び出し元が原因で断ることは、返事の型に `Result` で書く。受ける側は `Answer<T, 断る理由>` を返す。`?` は、内部の問題にも断る理由にも使える。
 
 ```rust,ignore
 #[derive(Serialize, Deserialize, Rpc)]
 #[rpc(Name::Bank -> Result<Balance, Refusal>)]
 struct Withdraw { user: u64, amount: u64 }
 
-#[derive(Debug, Serialize, Deserialize, thiserror::Error)] // Error が必要
-enum Refusal {
-    #[error("口座がありません")]
-    NotFound,
-    #[error("残高は {balance} です")]
-    NotEnoughBalance { balance: u64 },
-}
+#[derive(Debug, Serialize, Deserialize, nekobus::Refusal)]
+enum Refusal { NotFound, NotEnoughBalance { balance: u64 } }
 
-// 受ける側: Balance をそのまま返す
-service.serve(|_ctx, req: Withdraw| async move {
-    let account = find(req.user).await?;                    // 内部の問題
-    let account = account.ok_or(Refusal::NotFound)?;        // 断る
-    Ok(account.into())
-});
+// 受ける側。違う型の理由を返すとコンパイルエラーになる
+async fn withdraw(_ctx: Ctx, req: Withdraw) -> Answer<Balance, Refusal> {
+    let account = find(req.user).await?;             // 内部の問題(anyhow::Error)
+    let account = account.ok_or(Refusal::NotFound)?; // 断る
+    if account.balance < req.amount {
+        return Err(Refusal::NotEnoughBalance { balance: account.balance }.into());
+    }
+    // ..
+}
+service.serve(withdraw);
 
 // 呼ぶ側
 match ctx.request(&withdraw).await {
@@ -120,6 +119,8 @@ match ctx.request(&withdraw).await {
     Err(e) => {}                         // 相手が止まっている、時間切れ、通信の失敗
 }
 ```
+
+断ることのない操作は、`anyhow::Result<T>` を返す。`anyhow` 以外のエラーを `Answer` の中で `?` するときは、`.context("..")?` を挟む。
 
 `Internal` になるものは、受けた側のログと管理者への知らせにも出る。`Timeout` は、実行されたかどうか分からない。
 
@@ -259,11 +260,11 @@ DB.transaction(async |tx| {
     let accounts = ACCOUNTS.on(&tx);
     accounts.upsert(from, |a| a.balance -= 10).await?;
     accounts.upsert(to, |a| a.balance += 10).await?;
-    Ok(())
+    anyhow::Ok(())
 }).await?;
 ```
 
-`Err` を返すと、理由によらず全部取り消す。断るときも `Err(Refusal::NotFound.into())` か `?` で抜ける(`Ok(Err(..))` は書き込みが残るので、実行時にエラーになる)。
+`Err` を返すと、理由によらず全部取り消す。断ることがあるなら、結果を `Answer<T, Refusal>` で受け、`Err(Refusal::NotFound.into())` か `?` で抜ける(`Ok(Err(..))` は書き込みが残るので、実行時にエラーになる)。
 ぶつかると最初からやり直すので、中で送信などをしない。中では `ACCOUNTS` ではなく、`on(&tx)` したものを使う。
 
 ### 依頼する側が持つトランザクション
@@ -275,7 +276,7 @@ use nekobus_db::{ServeTx as _, Tx};
 
 service.serve_tx(&DB, withdraw);
 
-async fn withdraw(tx: Tx, req: Withdraw) -> anyhow::Result<bank::Account> {
+async fn withdraw(tx: Tx, req: Withdraw) -> Answer<bank::Account, Refusal> {
     let accounts = ACCOUNTS.on(&tx);
     let mut account = accounts.get(req.id.as_str()).await?.ok_or_else(|| Refusal::NotFound(req.id.clone()))?;
     if account.balance < req.amount {
@@ -289,22 +290,40 @@ async fn withdraw(tx: Tx, req: Withdraw) -> anyhow::Result<bank::Account> {
 頼む側は、1つなら `ctx.request`、まとめるなら `ctx.transaction` を使う。DB には触れない。
 
 ```rust,ignore
-ctx.transaction(Name::Bank, async |bank| {
-    let account = bank.request(&GetAccount { id: a }).await?; // 読んだ結果で、次を決められる
-    bank.request(&Withdraw { id: a, amount: account.balance / 2 }).await?;
-    bank.request(&Deposit { id: b, amount: account.balance / 2 }).await?;
-    Ok(())
-}).await?;
+/// 起こり得る失敗を並べる。`?` で自動で振り分けられる
+#[derive(Debug, nekobus::TxError)]
+enum BuyError {
+    Withdraw(withdraw::Refusal),
+    Give(give_item::Refusal),
+    Internal(anyhow::Error), // 内部の問題、通信の失敗
+}
 
-// 複数のサービス
-ctx.transaction([Name::Bank, Name::Shop], async |tx| {
-    tx.request(&Withdraw { id, amount: 100 }).await?;
+let result: Result<(), BuyError> = ctx.transaction([Name::Bank, Name::Shop], async |tx| {
+    let account = tx.request(&GetAccount { id }).await?; // 読んだ結果で、次を決められる
+    tx.request(&Withdraw { id, amount: price(&account) }).await?;
     tx.request(&GiveItem { id, item }).await?;
     Ok(())
-}).await?;
+}).await;
+
+match result {
+    Ok(()) => {}
+    Err(BuyError::Withdraw(withdraw::Refusal::NotEnoughBalance { balance })) => {}
+    Err(BuyError::Withdraw(withdraw::Refusal::NotFound)) => {}
+    Err(BuyError::Give(give_item::Refusal::Full)) => {}
+    Err(BuyError::Internal(e)) => return Err(e),
+}
 ```
 
-- 1つでも失敗するか断られると、全部取り消される。断られた理由は `error.downcast_ref::<Refusal>()` で取り出せる。
+結果の型は3通りから選ぶ。
+
+| 結果の型 | 使うとき |
+|---|---|
+| `Result<T, BuyError>` | 断る理由が2種類以上。書き忘れや分け忘れはコンパイルエラーになる |
+| `Answer<T, withdraw::Refusal>` | 断る理由が1種類 |
+| `anyhow::Result<T>` | 理由を分けない(最後を `anyhow::Ok(())` と書く) |
+
+- サービスが1つなら `Name::Bank` だけを渡す。
+- 1つでも失敗するか断られると、全部取り消される。
 - 依頼が5秒途切れるか、頼む側が落ちると、取り消される。
 - ぶつかると最初からやり直すので、中で送信などをしない。
 - 複数のサービスを使う間は、そのサービスへの他の書き込みが待つ(読み取りは待たない)。`DB.query(..)` で書き込むと待たないので、使わない。
