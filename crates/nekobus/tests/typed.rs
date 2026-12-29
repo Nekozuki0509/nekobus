@@ -20,32 +20,41 @@ impl ServiceName for Name {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Rpc)]
+#[rpc(Name::B -> u32)]
 struct Double(u32);
-impl Rpc for Double {
-    const SERVICE: &'static dyn ServiceName = &Name::B;
-    const OP: &'static str = "double";
-    type Res = u32;
-}
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Job)]
+#[job(Name::B)]
 struct Work(String);
-impl Job for Work {
-    const SERVICE: &'static dyn ServiceName = &Name::B;
-    const OP: &'static str = "work";
-}
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Event)]
+#[event(Name::B, name = "simple")]
 struct Plain(String);
-impl Event for Plain {
-    const TOPIC: &'static str = "typed_b.plain";
-}
 
+/// 手で書いた実装も使える。
 #[derive(Serialize, Deserialize)]
 struct Kept(String);
 impl Event for Kept {
     const TOPIC: &'static str = "typed_b.kept";
     const DURABLE: bool = true;
+}
+
+#[derive(Serialize, Deserialize, Rpc)]
+#[rpc(Name::B)]
+struct NoReply;
+
+#[derive(Serialize, Deserialize, Event)]
+#[event(Name::B, durable)]
+struct KeptToo;
+
+#[test]
+fn names() {
+    fn unit<R: Rpc<Res = ()>>() {}
+    unit::<NoReply>();
+    assert_eq!((NoReply::OP, NoReply::SERVICE.name()), ("no_reply", "typed_b"));
+    assert_eq!((Plain::TOPIC, Plain::DURABLE), ("b.simple", false));
+    assert_eq!((KeptToo::TOPIC, KeptToo::DURABLE), ("b.kept_too", true));
 }
 
 async fn check(ctx: Ctx, mut b: Service) {

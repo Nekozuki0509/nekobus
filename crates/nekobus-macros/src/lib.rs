@@ -4,6 +4,8 @@
 //! (型とマクロは名前空間が別なので、`use` すると両方が付いてくる)。
 //! `Share` はそのマクロを呼び、一覧を付けて `__share` に渡してもらう。
 
+mod typed;
+
 use std::{
     collections::HashSet,
     hash::{DefaultHasher, Hash, Hasher},
@@ -18,6 +20,28 @@ use syn::{
     parse::{Parse, ParseStream},
     parse_macro_input,
 };
+
+/// `nekobus::Rpc` を実装する。
+#[proc_macro_derive(Rpc, attributes(rpc))]
+pub fn rpc(item: TokenStream) -> TokenStream {
+    typed(typed::Kind::Rpc, parse_macro_input!(item as DeriveInput))
+}
+
+/// `nekobus::Job` を実装する。
+#[proc_macro_derive(Job, attributes(job))]
+pub fn job(item: TokenStream) -> TokenStream {
+    typed(typed::Kind::Job, parse_macro_input!(item as DeriveInput))
+}
+
+/// `nekobus::Event` を実装する。
+#[proc_macro_derive(Event, attributes(event))]
+pub fn event(item: TokenStream) -> TokenStream {
+    typed(typed::Kind::Event, parse_macro_input!(item as DeriveInput))
+}
+
+fn typed(kind: typed::Kind, item: DeriveInput) -> TokenStream {
+    typed::expand(kind, item).unwrap_or_else(|e| e.to_compile_error()).into()
+}
 
 /// 他のモジュールに見せる型。[`macro@Share`] の変換先にできる。
 #[proc_macro_derive(Shared)]

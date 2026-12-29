@@ -26,6 +26,34 @@ mod typed;
 pub use ctx::Ctx;
 pub use error::CallError;
 pub use local::LocalBus;
+/// 送る型に、宛先と名前を結びつける。名前は型名から決まる(`GetBalance` → `get_balance`)。
+///
+/// ```
+/// use nekobus::{Event, Job, Rpc, ServiceName};
+/// use serde::{Deserialize, Serialize};
+///
+/// enum Name { Bank }
+/// impl ServiceName for Name {
+///     fn name(&self) -> &'static str { "bank" }
+/// }
+///
+/// #[derive(Serialize, Deserialize, Rpc)]
+/// #[rpc(Name::Bank -> u64)] // 返事がなければ `-> ..` を省く
+/// struct GetBalance { user: u64 }
+///
+/// #[derive(Serialize, Deserialize, Job)]
+/// #[job(Name::Bank, name = "pay")] // 型名を変えても通信名を変えたくないとき
+/// struct PaySalary { user: u64 }
+///
+/// #[derive(Serialize, Deserialize, Event)]
+/// #[event(Name::Bank, durable)] // durable: 落ちているサービスにも起動後に届く
+/// struct PaymentDone { user: u64 }
+///
+/// assert_eq!(GetBalance::OP, "get_balance");
+/// assert_eq!(PaySalary::OP, "pay");
+/// assert_eq!(PaymentDone::TOPIC, "bank.payment_done");
+/// ```
+pub use nekobus_macros::{Event, Job, Rpc};
 /// 自分の型から、他のモジュールに見せる型への `From` を作る。
 ///
 /// 同じ名前の項目を写し、見せる型にない項目は渡さない。型が違っても `Into` があれば変換する(`u32` → `u64` など)。

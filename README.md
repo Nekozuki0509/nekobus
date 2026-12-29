@@ -55,7 +55,7 @@ async fn main() -> anyhow::Result<()> {
 名前と応答の型を、送る型に一度だけ書いておく。打ち間違いや型の取り違えがコンパイルエラーになる。
 
 ```rust,ignore
-use nekobus::{Rpc, ServiceName};
+use nekobus::{Event, Job, Rpc, ServiceName};
 
 enum Name { Example }
 impl ServiceName for Name {
@@ -64,17 +64,23 @@ impl ServiceName for Name {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Rpc)]
+#[rpc(Name::Example -> u32)] // 返事がなければ `-> ..` を省く
 struct Double(u32);
-impl Rpc for Double {
-    const SERVICE: &'static dyn ServiceName = &Name::Example;
-    const OP: &'static str = "double";
-    type Res = u32;
-}
+
+#[derive(Serialize, Deserialize, Job)]
+#[job(Name::Example)]
+struct Work { id: u64 }
+
+#[derive(Serialize, Deserialize, Event)]
+#[event(Name::Example)] // `#[event(Name::Example, durable)]` なら、落ちているサービスにも起動後に届く
+struct Counted { count: u32 }
 
 service.serve(|_ctx, Double(x)| async move { Ok(x * 2) });
 let y = ctx.request(&Double(21)).await?; // u32
 ```
+
+通信名は型名から決まる(`GetBalance` → `get_balance`、イベントは `example.counted` のようにサービス名が付く)。型名を変えると通信名も変わるので、送る側と受ける側を両方とも更新する。未処理のジョブが残る場合などは、`#[job(Name::Example, name = "work")]` のように固定する。trait を手で実装してもよい。
 
 | trait | 送る側 | 受ける側 | 対応する文字列版 |
 |---|---|---|---|
