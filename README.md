@@ -82,6 +82,30 @@ let y = ctx.request(&Double(21)).await?; // u32
 | `Job` | `submit` | `serve_job` | `send` / `handle_job` |
 | `Event` | `publish` | `subscribe` | `emit` / `on_event`(`DURABLE = true` なら `emit_durable` / `on_durable_event`) |
 
+### 自分の型から、見せる型に変換する
+
+DB の行などの内部の型は他のモジュールに渡さず、見せる分だけの型に写す。
+
+```rust,ignore
+use nekobus::Share;
+
+#[record]
+#[derive(Debug, Clone, Default, Share)]
+#[share(Balance, can_borrow = |a| a.can_borrow())] // 計算して入れる項目
+pub struct Account {
+    #[key]
+    pub user: u64,       // 同じ名前なら何も書かない
+    #[share(amount)]
+    pub balance: u64,    // 名前が違う
+    #[share(skip)]
+    pub memo: String,    // 渡さない
+}
+
+let shown: Balance = account.into();
+```
+
+片方にしかない項目があるとコンパイルエラーになる。`Option` や `Vec` の中身の変換は、計算して入れる。変換先は1つだけで、2つ目からは `From` を手で書く。中身のない enum にも使える。
+
 ### 警告とエラーを管理者に知らせる
 
 `tracing::warn!`、`tracing::error!`、パニック、`run` の終了理由は、stderr に出るほか、永続イベント `SERVICE_REPORT`(中身は `Report`)としても流れる。nekocord の `Host::report_to` を使うと、Discord に投稿される。
