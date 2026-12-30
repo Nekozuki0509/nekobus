@@ -4,7 +4,7 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{CallError, Ctx, Service};
+use crate::{CallError, Ctx, Service, TxError};
 
 /// サービス名。サービスの一覧を enum で作り、それに実装する。
 pub trait ServiceName: Sync {
@@ -17,15 +17,15 @@ pub trait Rpc: Serialize + DeserializeOwned + Send + Sync + 'static {
     const OP: &'static str;
     /// 届く返事。断ることがあるなら `Result<Account, Refusal>` の形にする。
     type Res: Serialize + DeserializeOwned + Send + 'static;
-    /// 処理の結果。`Res` が `Result<T, E>` なら `Answer<T, E>`、それ以外は `anyhow::Result<Res>`。
-    type Reply: Send + 'static;
+    /// 処理がうまくいったときの型。`Res` が `Result<T, E>` なら `T`、それ以外は `Res`。
+    type Value: Send + 'static;
+    /// 処理の失敗。`Res` が `Result<T, E>` なら `Fail<E>`、それ以外は `anyhow::Error`。
+    type Fail: TxError + 'static;
 
     /// 処理の結果を、届ける返事にする。内部の問題なら `Err`。
-    fn settle(reply: Self::Reply) -> anyhow::Result<Self::Res>;
+    fn settle(result: Result<Self::Value, Self::Fail>) -> anyhow::Result<Self::Res>;
     /// 届いた返事を、処理の結果の形に戻す。
-    fn open(res: anyhow::Result<Self::Res>) -> Self::Reply;
-    /// 失敗なら `Err`。内部の問題なら、その中身も入る。
-    fn check(reply: &Self::Reply) -> Result<(), Option<&anyhow::Error>>;
+    fn open(res: anyhow::Result<Self::Res>) -> Result<Self::Value, Self::Fail>;
 }
 
 /// 永続ジョブ。[`Ctx::submit`] で送り、[`Service::serve_job`] で受ける。
@@ -73,7 +73,7 @@ impl Service {
     where
         R: Rpc,
         F: Fn(Ctx, R) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = R::Reply> + Send + 'static,
+        Fut: Future<Output = Result<R::Value, R::Fail>> + Send + 'static,
     {
         self.assert_mine(R::SERVICE, R::OP);
         self.handle(R::OP, move |ctx, req| {

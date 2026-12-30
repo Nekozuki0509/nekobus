@@ -160,7 +160,7 @@ enum Stop<E> {
 
 impl Transaction {
     /// 依頼を1つ実行する。断られるか失敗すると `Err` になり、全体が取り消される。
-    pub async fn request<R: Rpc>(&self, req: &R) -> R::Reply {
+    pub async fn request<R: Rpc>(&self, req: &R) -> Result<R::Value, R::Fail> {
         R::open(self.run::<R>(req).await)
     }
 

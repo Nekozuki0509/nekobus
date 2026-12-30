@@ -86,31 +86,27 @@ pub fn expand(kind: Kind, item: DeriveInput) -> Result<Tokens> {
             let (p, r) = (quote!(::nekobus::__private), quote!(::core::result::Result));
             let body = match refusable(&res) {
                 Some((ok, refusal)) => quote! {
-                    type Reply = ::nekobus::Answer<#ok, #refusal>;
-                    fn settle(reply: Self::Reply) -> #p::Result<#res> {
-                        match reply {
+                    type Value = #ok;
+                    type Fail = ::nekobus::Fail<#refusal>;
+                    fn settle(result: ::nekobus::Answer<#ok, #refusal>) -> #p::Result<#res> {
+                        match result {
                             #r::Ok(value) => #r::Ok(#r::Ok(value)),
                             #r::Err(::nekobus::Fail::Refused(reason)) => #r::Ok(#r::Err(reason)),
                             #r::Err(::nekobus::Fail::Internal(error)) => #r::Err(error),
                         }
                     }
-                    fn open(res: #p::Result<#res>) -> Self::Reply {
+                    fn open(res: #p::Result<#res>) -> ::nekobus::Answer<#ok, #refusal> {
                         res?.map_err(::nekobus::Fail::Refused)
-                    }
-                    fn check(reply: &Self::Reply) -> #r<(), ::core::option::Option<&#p::Error>> {
-                        reply.as_ref().map(|_| ()).map_err(::nekobus::TxError::internal)
                     }
                 },
                 None => quote! {
-                    type Reply = #p::Result<#res>;
-                    fn settle(reply: Self::Reply) -> #p::Result<#res> {
-                        reply
+                    type Value = #res;
+                    type Fail = #p::Error;
+                    fn settle(result: #p::Result<#res>) -> #p::Result<#res> {
+                        result
                     }
-                    fn open(res: #p::Result<#res>) -> Self::Reply {
+                    fn open(res: #p::Result<#res>) -> #p::Result<#res> {
                         res
-                    }
-                    fn check(reply: &Self::Reply) -> #r<(), ::core::option::Option<&#p::Error>> {
-                        reply.as_ref().map(|_| ()).map_err(::core::option::Option::Some)
                     }
                 },
             };

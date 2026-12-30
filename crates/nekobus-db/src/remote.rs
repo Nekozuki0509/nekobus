@@ -17,7 +17,7 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow};
 use futures::{FutureExt, future::BoxFuture};
-use nekobus::{Ctx, Rpc, Service, tx::wire::*};
+use nekobus::{Ctx, Rpc, Service, TxError, tx::wire::*};
 use surrealdb::types::{Bytes, Object, RecordId, Value};
 use tokio::{
     sync::{RwLockReadGuard, RwLockWriteGuard, mpsc, oneshot},
@@ -73,6 +73,73 @@ impl Remote {
     }
 }
 
+/// [`ServeTx::serve_tx`] に渡せる処理: `async fn(&Tx, R) -> Result<T, E>` か、`Fn(Tx, R)` のクロージャ。
+///
+/// `M` は、どちらの形かを見分けるための印で、書く必要はない。
+#[diagnostic::on_unimplemented(
+    message = "`serve_tx` に渡せる形ではありません",
+    label = "`async fn(&Tx, 依頼の型) -> Answer<T, Refusal>` か `|tx: Tx, req: 依頼の型| async move {{ .. }}` を渡してください",
+    note = "クロージャは `&Tx` では受けられません。`tx: Tx` で受けてください",
+    note = "クロージャの最後の `.into()` は要りません(`serve_tx` が変換します)"
+)]
+pub trait TxHandler<R, M>: Send + Sync + 'static {
+    /// うまくいったときに返す型。
+    type Value: Send;
+    /// 失敗の型。
+    type Fail;
+
+    #[doc(hidden)]
+    fn run(&self, tx: Tx, req: R) -> BoxFuture<'_, Result<Self::Value, Self::Fail>>;
+}
+
+#[doc(hidden)]
+pub struct ByValue;
+#[doc(hidden)]
+pub struct ByRef;
+
+impl<R, F, Fut, T, E> TxHandler<R, ByValue> for F
+where
+    F: Fn(Tx, R) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<T, E>> + Send + 'static,
+    T: Send,
+{
+    type Value = T;
+    type Fail = E;
+
+    fn run(&self, tx: Tx, req: R) -> BoxFuture<'_, Result<T, E>> {
+        self(tx, req).boxed()
+    }
+}
+
+/// `&Tx` を借りたままの処理を表す。`Fn(&Tx, R) -> Fut` とは書けない(`Fut` が借用ごとに違う型になる)ため。
+#[doc(hidden)]
+pub trait Borrowing<'a, R>: Fn(&'a Tx, R) -> Self::Fut {
+    type Fut: Future<Output = Self::Out> + Send + 'a;
+    type Out;
+}
+impl<'a, R, F, Fut> Borrowing<'a, R> for F
+where
+    F: Fn(&'a Tx, R) -> Fut,
+    Fut: Future + Send + 'a,
+{
+    type Fut = Fut;
+    type Out = Fut::Output;
+}
+
+impl<R, F, T, E> TxHandler<R, ByRef> for F
+where
+    F: for<'a> Borrowing<'a, R, Out = Result<T, E>> + Send + Sync + 'static,
+    R: Send + 'static,
+    T: Send,
+{
+    type Value = T;
+    type Fail = E;
+
+    fn run(&self, tx: Tx, req: R) -> BoxFuture<'_, Result<T, E>> {
+        async move { self(&tx, req).await }.boxed()
+    }
+}
+
 /// トランザクションの中で動く処理を登録する。
 pub trait ServeTx {
     /// [`Rpc`] を、トランザクションの中で受ける。`Err` を返すと、断るときも内部エラーのときも、全部取り消す。
@@ -80,33 +147,36 @@ pub trait ServeTx {
     /// 単独の依頼(`ctx.request`)にも、依頼する側が持つトランザクション(`ctx.transaction`)にも使われる。
     /// ぶつかるとやり直すので、中では DB の操作だけを行う。
     ///
+    /// 返した型は、`#[rpc(..)]` に書いた型へ `From` で変換して届ける。DB の型のまま返せる。
+    ///
     /// ```ignore
     /// service.serve_tx(&DB, withdraw);
     ///
-    /// async fn withdraw(tx: Tx, req: Withdraw) -> Answer<bank::Account, Refusal> {
-    ///     let accounts = ACCOUNTS.on(&tx);
-    ///     let mut account =
-    ///         accounts.get(req.id.as_str()).await?.ok_or_else(|| Refusal::NotFound { id: req.id.clone() })?;
+    /// async fn withdraw(tx: &Tx, req: Withdraw) -> Answer<Account, Refusal> {
+    ///     let accounts = ACCOUNTS.on(tx);
+    ///     let mut account = accounts.get(&req.id).await?.ok_or_else(|| Refusal::not_found(&req.id))?;
     ///     // ..
-    ///     Ok(accounts.put(account).await?.into())
+    ///     Ok(accounts.put(account).await?)
     /// }
     /// ```
     ///
+    /// その場に書くなら `|tx: Tx, req: Withdraw| async move { .. }`。クロージャは `&Tx` では受けられない。
+    ///
     /// # Panics
     /// 別のサービス宛ての型を渡した場合。
-    fn serve_tx<R, F, Fut>(&mut self, db: &'static Database, f: F) -> &mut Self
+    fn serve_tx<R, M, F>(&mut self, db: &'static Database, f: F) -> &mut Self
     where
         R: Rpc,
-        F: Fn(Tx, R) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = R::Reply> + Send + 'static;
+        F: TxHandler<R, M, Fail = R::Fail>,
+        F::Value: Into<R::Value>;
 }
 
 impl ServeTx for Service {
-    fn serve_tx<R, F, Fut>(&mut self, db: &'static Database, f: F) -> &mut Self
+    fn serve_tx<R, M, F>(&mut self, db: &'static Database, f: F) -> &mut Self
     where
         R: Rpc,
-        F: Fn(Tx, R) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = R::Reply> + Send + 'static,
+        F: TxHandler<R, M, Fail = R::Fail>,
+        F::Value: Into<R::Value>,
     {
         self.assert_mine(R::SERVICE, R::OP);
         let f = Arc::new(f);
@@ -114,9 +184,9 @@ impl ServeTx for Service {
         let handler: Handler = Arc::new(move |tx, payload| {
             let f = in_session.clone();
             async move {
-                let result = f(tx, nekobus::tx::decode(&payload)?).await;
-                let refused = R::check(&result).is_err();
-                Ok((nekobus::tx::encode(&R::settle(result)?)?, refused))
+                let result = f.run(tx, nekobus::tx::decode(&payload)?).await;
+                let refused = result.is_err();
+                Ok((nekobus::tx::encode(&R::settle(result.map(Into::into))?)?, refused))
             }
             .boxed()
         });
@@ -127,13 +197,9 @@ impl ServeTx for Service {
                 // やり直すたびに、新しい依頼として渡す
                 let payload = nekobus::tx::encode(&req)?;
                 let (f, payload) = (&f, &payload);
-                let run = |tx| async move {
-                    match nekobus::tx::decode(payload) {
-                        Ok(req) => f(tx, req).await,
-                        Err(e) => R::open(Err(e)),
-                    }
-                };
-                R::settle(db.attempt(run, R::check, |e| R::open(Err(e))).await)
+                let run = |tx| async move { f.run(tx, nekobus::tx::decode(payload)?).await };
+                let result = db.attempt(run, check, |e| Err(e.into())).await;
+                R::settle(result.map(Into::into))
             }
         });
         if !db.remote.installed.swap(true, Ordering::Relaxed) {
@@ -141,6 +207,11 @@ impl ServeTx for Service {
         }
         self
     }
+}
+
+/// 失敗なら `Err`。内部の問題なら、その中身も入る。
+fn check<T, E: TxError>(result: &Result<T, E>) -> Result<(), Option<&anyhow::Error>> {
+    result.as_ref().map(|_| ()).map_err(E::internal)
 }
 
 fn install(service: &mut Service, db: &'static Database) {

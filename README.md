@@ -278,16 +278,18 @@ use nekobus_db::{ServeTx as _, Tx};
 
 service.serve_tx(&DB, withdraw);
 
-async fn withdraw(tx: Tx, req: Withdraw) -> Answer<bank::Account, Refusal> {
-    let accounts = ACCOUNTS.on(&tx);
-    let mut account = accounts.get(req.id.as_str()).await?.ok_or_else(|| Refusal::not_found(&req.id))?;
+async fn withdraw(tx: &Tx, req: Withdraw) -> Answer<Account, Refusal> {
+    let accounts = ACCOUNTS.on(tx);
+    let mut account = accounts.get(&req.id).await?.ok_or_else(|| Refusal::not_found(&req.id))?;
     if account.balance < req.amount {
         return Err(Refusal::not_enough_balance(account.balance));
     }
     account.balance -= req.amount;
-    Ok(accounts.put(account).await?.into())
+    Ok(accounts.put(account).await?) // DB の型のまま返せる
 }
 ```
+
+返した型は、`#[rpc(..)]` に書いた型へ `serve_tx` が `From` で変換する(`#[derive(Share)]` が作るものでよい)。その場に書くなら `|tx: Tx, req: Withdraw| async move { .. }`。クロージャは `&Tx` では受けられず、最後の `.into()` は付けない。
 
 頼む側は、1つなら `ctx.request`、まとめるなら `ctx.transaction` を使う。DB には触れない。
 

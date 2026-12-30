@@ -67,11 +67,19 @@ async fn subtract(table: &Table<Row>, tx: &Tx, id: &str, amount: u64) -> Answer<
     Ok(after)
 }
 
+impl From<Row> for u64 {
+    fn from(row: Row) -> Self {
+        row.count
+    }
+}
+
+/// DB の型のまま返す。`serve_tx` が `Balance` の返事の型に変換する。
+async fn balance(tx: &Tx, req: Balance) -> Answer<Row, Refusal> {
+    ACCOUNTS.on(tx).get(&req.0).await?.ok_or_else(|| Refusal::not_found(&req.0))
+}
+
 pub fn bank(service: &mut Service) {
-    service.serve_tx(&BANK, |tx: Tx, req: Balance| async move {
-        let row = ACCOUNTS.on(&tx).get(req.0.as_str()).await?;
-        Ok(row.ok_or_else(|| Refusal::not_found(&req.0))?.count)
-    });
+    service.serve_tx(&BANK, balance);
     service.serve_tx(&BANK, |tx: Tx, Withdraw(id, amount)| async move {
         subtract(&ACCOUNTS, &tx, &id, amount).await
     });
@@ -80,13 +88,13 @@ pub fn bank(service: &mut Service) {
     });
 }
 
-async fn take(tx: Tx, Take(id, amount): Take) -> Answer<u64, SoldOut> {
-    let mut row = STOCK.on(&tx).get(id.as_str()).await?.unwrap_or_default();
+async fn take(tx: &Tx, Take(id, amount): Take) -> Answer<u64, SoldOut> {
+    let mut row = STOCK.on(tx).get(id.as_str()).await?.unwrap_or_default();
     if row.count < amount {
         return Err(SoldOut::gone(row.count));
     }
     row.count -= amount;
-    Ok(STOCK.on(&tx).put(row).await?.count)
+    Ok(STOCK.on(tx).put(row).await?.count)
 }
 
 pub fn shop(service: &mut Service) {
