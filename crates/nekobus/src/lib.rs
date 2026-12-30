@@ -59,6 +59,35 @@ pub use local::LocalBus;
 /// ```
 pub use nekobus_macros::{Event, Job, Rpc};
 /// 断る理由の型に付ける。[`Answer`] を返す処理の中で、`?` と `.into()` で断れるようになる。
+///
+/// enum には、理由ごとの関数もできる。文字列は `&str` のまま渡せる。
+///
+/// ```
+/// use nekobus::{Answer, Refusal};
+///
+/// #[derive(Debug, PartialEq, Refusal)]
+/// enum Refusal {
+///     AlreadyExists,
+///     NotFound { id: String },
+///     NotEnough { have: u64, need: u64 },
+///     Type(String, Option<u8>),
+/// }
+///
+/// fn find(id: &str) -> Answer<u64, Refusal> {
+///     match id {
+///         "a" => Err(Refusal::already_exists()),
+///         "b" => Err(Refusal::not_enough(1, 2)),
+///         "c" => Err(Refusal::r#type("x", None)),
+///         _ => None.ok_or_else(|| Refusal::not_found(id)),
+///     }
+/// }
+/// # use nekobus::Fail;
+/// # let reason = |id| match find(id) { Err(Fail::Refused(r)) => r, other => panic!("{other:?}") };
+/// assert_eq!(reason("a"), Refusal::AlreadyExists);
+/// assert_eq!(reason("b"), Refusal::NotEnough { have: 1, need: 2 });
+/// assert_eq!(reason("c"), Refusal::Type("x".into(), None));
+/// assert_eq!(reason("z"), Refusal::NotFound { id: "z".into() });
+/// ```
 pub use nekobus_macros::Refusal;
 /// [`Ctx::transaction`] で起こり得る失敗を並べた enum に付ける。頼む操作の断る理由と、`Internal(anyhow::Error)` を並べる。
 ///

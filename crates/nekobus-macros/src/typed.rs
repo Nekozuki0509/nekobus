@@ -162,7 +162,7 @@ fn refusable(res: &Type) -> Option<(&Type, &Type)> {
 }
 
 /// `GetBalance` → `get_balance`、`HTTPStatus` → `http_status`
-fn snake(name: &str) -> String {
+pub fn snake(name: &str) -> String {
     let chars: Vec<char> = name.chars().collect();
     let mut out = String::new();
     for (i, c) in chars.iter().enumerate() {

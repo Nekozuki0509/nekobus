@@ -56,13 +56,13 @@ pub static STOCK: Table<Row> = Table::new(&SHOP);
 
 async fn subtract(table: &Table<Row>, tx: &Tx, id: &str, amount: u64) -> Answer<u64, Refusal> {
     let rows = table.on(tx);
-    let mut row = rows.get(id).await?.ok_or_else(|| Refusal::NotFound(id.into()))?;
+    let mut row = rows.get(id).await?.ok_or_else(|| Refusal::not_found(id))?;
     // 書いた後で断っても、残らないことを確かめるために、先に書く
     let before = row.count;
     row.count = before.saturating_sub(amount);
     let after = rows.put(row).await?.count;
     if before < amount {
-        return Err(Refusal::NotEnough { have: before, need: amount }.into());
+        return Err(Refusal::not_enough(before, amount));
     }
     Ok(after)
 }
@@ -70,7 +70,7 @@ async fn subtract(table: &Table<Row>, tx: &Tx, id: &str, amount: u64) -> Answer<
 pub fn bank(service: &mut Service) {
     service.serve_tx(&BANK, |tx: Tx, req: Balance| async move {
         let row = ACCOUNTS.on(&tx).get(req.0.as_str()).await?;
-        Ok(row.ok_or_else(|| Refusal::NotFound(req.0.clone()))?.count)
+        Ok(row.ok_or_else(|| Refusal::not_found(&req.0))?.count)
     });
     service.serve_tx(&BANK, |tx: Tx, Withdraw(id, amount)| async move {
         subtract(&ACCOUNTS, &tx, &id, amount).await
@@ -83,7 +83,7 @@ pub fn bank(service: &mut Service) {
 async fn take(tx: Tx, Take(id, amount): Take) -> Answer<u64, SoldOut> {
     let mut row = STOCK.on(&tx).get(id.as_str()).await?.unwrap_or_default();
     if row.count < amount {
-        return Err(SoldOut::Gone { left: row.count }.into());
+        return Err(SoldOut::gone(row.count));
     }
     row.count -= amount;
     Ok(STOCK.on(&tx).put(row).await?.count)

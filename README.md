@@ -103,9 +103,9 @@ enum Refusal { NotFound, NotEnoughBalance { balance: u64 } }
 // 受ける側。違う型の理由を返すとコンパイルエラーになる
 async fn withdraw(_ctx: Ctx, req: Withdraw) -> Answer<Balance, Refusal> {
     let account = find(req.user).await?;             // 内部の問題(anyhow::Error)
-    let account = account.ok_or(Refusal::NotFound)?; // 断る
+    let account = account.ok_or_else(Refusal::not_found)?; // 断る
     if account.balance < req.amount {
-        return Err(Refusal::NotEnoughBalance { balance: account.balance }.into());
+        return Err(Refusal::not_enough_balance(account.balance));
     }
     // ..
 }
@@ -119,6 +119,8 @@ match ctx.request(&withdraw).await {
     Err(e) => {}                         // 相手が止まっている、時間切れ、通信の失敗
 }
 ```
+
+`#[derive(Refusal)]` は、理由ごとに小文字の関数(`Refusal::not_enough_balance(..)`)を作る。引数は書いた順で、文字列は `&str` のまま渡せる。`Refusal::NotEnoughBalance { .. }.into()` と書いてもよい。
 
 断ることのない操作は、`anyhow::Result<T>` を返す。`anyhow` 以外のエラーを `Answer` の中で `?` するときは、`.context("..")?` を挟む。
 
@@ -278,9 +280,9 @@ service.serve_tx(&DB, withdraw);
 
 async fn withdraw(tx: Tx, req: Withdraw) -> Answer<bank::Account, Refusal> {
     let accounts = ACCOUNTS.on(&tx);
-    let mut account = accounts.get(req.id.as_str()).await?.ok_or_else(|| Refusal::NotFound(req.id.clone()))?;
+    let mut account = accounts.get(req.id.as_str()).await?.ok_or_else(|| Refusal::not_found(&req.id))?;
     if account.balance < req.amount {
-        return Err(Refusal::NotEnoughBalance { balance: account.balance }.into());
+        return Err(Refusal::not_enough_balance(account.balance));
     }
     account.balance -= req.amount;
     Ok(accounts.put(account).await?.into())
