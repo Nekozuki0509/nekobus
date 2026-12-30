@@ -57,6 +57,18 @@ where
     })
 }
 
+/// TLS の暗号化に使う部品を決める。先に決めてあれば何もしない。
+///
+/// 依存するクレート(`async-nats`、`surrealdb`)が別々の部品を有効にするので、同じワークスペースでビルドすると2つ入る。
+/// 決めておかないと、Discord や DB に TLS でつなぐ時にパニックになる。
+///
+/// `ring` には耐量子暗号がなく非推奨の印が付いているが、`async-nats` が必ず入れるもので、C のビルドも増えない。
+#[cfg_attr(feature = "nats", allow(deprecated))]
+fn choose_crypto() {
+    #[cfg(feature = "nats")]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 impl Service {
     /// NATS を使わない。
     pub fn local(name: &str) -> Self {
@@ -65,6 +77,7 @@ impl Service {
 
     /// 同じ `bus` に載せた `Service` 同士がやり取りできる(主にテスト用)。
     pub fn on_bus(bus: &LocalBus, name: &str) -> Self {
+        choose_crypto();
         let node = Node::new(name);
         bus.join(node.clone());
         Self { ctx: Ctx { node, transport: Transport::Local(bus.clone()) }, before: Vec::new(), tasks: Vec::new() }
@@ -76,12 +89,14 @@ impl Service {
     /// `prefix` が英数字・`_`・`-` 以外を含む場合と、`_event` で終わる場合。
     #[cfg(feature = "nats")]
     pub async fn nats(prefix: &str, name: &str, url: &str) -> anyhow::Result<Self> {
+        choose_crypto();
         Ok(Self::from_client(prefix, name, async_nats::connect(url).await?))
     }
 
     /// 接続済みのクライアントを使う。引数と panic の条件は [`Service::nats`] と同じ。
     #[cfg(feature = "nats")]
     pub fn from_client(prefix: &str, name: &str, client: async_nats::Client) -> Self {
+        choose_crypto();
         crate::nats::check_prefix(prefix);
         let transport = Transport::Nats { client, prefix: prefix.into() };
         Self { ctx: Ctx { node: Node::new(name), transport }, before: Vec::new(), tasks: Vec::new() }

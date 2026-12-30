@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 default = ["nats"]
-nats = ["dep:async-nats"]
+nats = ["dep:async-nats", "dep:rustls"]
 
 [dependencies]
 anyhow.workspace = true
@@ -16,6 +16,7 @@ bytes.workspace = true
 futures.workspace = true
 nekobus-macros = { path = "../nekobus-macros" }
 rmp-serde.workspace = true
+rustls = { workspace = true, optional = true }
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
